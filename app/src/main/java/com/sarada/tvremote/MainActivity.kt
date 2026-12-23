@@ -16,6 +16,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Image
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -277,7 +279,7 @@ private fun TvRemoteApp(
     var showNumpadDialog by remember { mutableStateOf(false) }
     var showSmartKbdDialog by remember { mutableStateOf(false) }
     var showPinLoginDialog by remember { mutableStateOf(false) }
-    var showMirrorDialog by remember { mutableStateOf(false) }
+    var showMirrorDialog by rememberSaveable { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     var showServerDialog by remember { mutableStateOf(false) }
     var pendingPcConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -3306,7 +3308,7 @@ private fun TvMirrorDialog(
     var qualityPref by remember { mutableStateOf(MirrorQuality.AUTO) }
     var isPaused by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
-    var isFullscreen by remember { mutableStateOf(false) }
+    var isFullscreen by rememberSaveable { mutableStateOf(false) }
     var showFsOverlay by remember { mutableStateOf(true) }
 
     // Ensure clean start & teardown of dedicated ADB H.264 + Audio streams
@@ -3319,8 +3321,18 @@ private fun TvMirrorDialog(
         }
     }
 
-    // Immersive landscape fullscreen management (restores cleanly on exit or dismiss)
-    DisposableEffect(isFullscreen) {
+    // Immersive landscape orientation management (restores cleanly when dialog closes)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (activity != null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                WindowCompat.getInsetsController(activity.window, view)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    LaunchedEffect(isFullscreen) {
         if (activity != null) {
             val win = activity.window
             val ctrl = WindowCompat.getInsetsController(win, view)
@@ -3331,12 +3343,6 @@ private fun TvMirrorDialog(
             } else {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 ctrl.show(WindowInsetsCompat.Type.systemBars())
-            }
-        }
-        onDispose {
-            if (activity != null && isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                WindowCompat.getInsetsController(activity.window, view).show(WindowInsetsCompat.Type.systemBars())
             }
         }
     }
@@ -3355,12 +3361,43 @@ private fun TvMirrorDialog(
     }
 
     Dialog(
-        onDismissRequest = closeSafely,
+        onDismissRequest = {
+            if (isFullscreen) {
+                isFullscreen = false
+            } else {
+                closeSafely()
+            }
+        },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = !isFullscreen,
         ),
     ) {
+        BackHandler(enabled = isFullscreen) {
+            isFullscreen = false
+        }
+
+        val dialogView = LocalView.current
+        val dialogWindow = (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+        LaunchedEffect(isFullscreen, dialogWindow) {
+            dialogWindow?.let { w ->
+                WindowCompat.setDecorFitsSystemWindows(w, !isFullscreen)
+                if (isFullscreen) {
+                    w.setLayout(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                }
+                val ctrl = WindowCompat.getInsetsController(w, dialogView)
+                if (isFullscreen) {
+                    ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ctrl.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    ctrl.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
         if (isFullscreen) {
             // ==================== FULL-SCREEN LANDSCAPE IMMERSIVE PLAYER ====================
             Box(
@@ -3372,16 +3409,24 @@ private fun TvMirrorDialog(
                         indication = null,
                     ) { showFsOverlay = !showFsOverlay },
             ) {
-                MirrorVideoViewport(
-                    demoMode = demoMode,
-                    stats = stats,
-                    fallbackBmp = fallbackBmp,
-                    engine = engine,
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(16f / 9f)
-                        .align(Alignment.Center),
-                )
+                BoxWithConstraints(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 16f / 9f
+                    val videoMod = if (containerAspect > 16f / 9f) {
+                        Modifier.fillMaxHeight().aspectRatio(16f / 9f)
+                    } else {
+                        Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                    }
+                    MirrorVideoViewport(
+                        demoMode = demoMode,
+                        stats = stats,
+                        fallbackBmp = fallbackBmp,
+                        engine = engine,
+                        modifier = videoMod,
+                    )
+                }
 
                 AnimatedVisibility(
                     visible = showFsOverlay,
@@ -3530,7 +3575,9 @@ private fun TvMirrorDialog(
                                 },
                             ) {
                                 Text(
-                                    if (isMuted) "🔇 Muted" else "🔊 ${stats.audioState}",
+                                    if (!stats.audioSupported) "🔇 ${stats.audioState}"
+                                    else if (isMuted) "🔇 Muted"
+                                    else "🔊 ${stats.audioState}",
                                     fontSize = 10.sp,
                                     color = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -3574,6 +3621,12 @@ private fun TvMirrorDialog(
 
                     if (stats.error != null) {
                         Text(stats.error!!, color = ExpressiveColors.Orange, fontSize = 11.sp)
+                    } else if (!stats.audioSupported && !demoMode) {
+                        Text(
+                            "Note: Sony/Android TV OS blocks internal ADB audio capture — pair Bluetooth audio to TV or listen from TV.",
+                            color = ExpressiveColors.Muted,
+                            fontSize = 11.sp,
+                        )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
