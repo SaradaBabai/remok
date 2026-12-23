@@ -1,96 +1,84 @@
-# Remok — Smart AI TV Remote & RAM Cleaner (No PC Needed)
+# Remok — Smart AI TV Remote, Live Screen Mirror & RAM Booster (No PC Needed)
 
-A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to control any **Android TV / Google TV** directly from your phone — **no PC or server required**.
+A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to control, monitor, and stream any **Android TV / Google TV** directly from your phone — **no PC or server required**.
 
-## Screenshots
+## Latest Screenshots (v2.11)
 
-| Remote & D-Pad | Live Now Playing | Remok AI + Voice Mic |
+| Remote Control & Live Power | Live TV Mirror & Controls | Touchpad & Now Playing |
 | :---: | :---: | :---: |
-| ![Remote Control](screenshots/01-remote.png) | ![Live Now Playing](screenshots/02-touchpad-home.png) | ![Remok AI Chat](screenshots/03-remok-ai.png) |
+| ![Remote Control](screenshots/01-remote.png) | ![Live TV Mirror](screenshots/02-live-mirror.png) | ![Now Playing and Modes](screenshots/02-touchpad-home.png) |
 
-| Apps & Direct Cast | Tailscale & Wake-on-LAN |
-| :---: | :---: |
-| ![Apps and Cast](screenshots/04-apps-cast.png) | ![Tailscale and WoL](screenshots/05-settings-wol-ota.png) |
-
----
-
-## Features
-
-- **Remok Ergonomic Remote Control**: Sleek dark UI with **D-Pad**, **Keypad (`123`)**, **Continuous Magic Touchpad** (`Glide • Tap OK • 2x Back • Hold Menu`), **Quick More Keys**, flanking **Volume / Channel** rockers, thumb-zone **Back / Home / Menu** bar, **Media Transport**, and **Color Keys** (`Red`, `Green`, `Yellow`, `Blue`).
-- **Live Home Now Playing**: Displays live currently playing video/song titles and app state right on the home screen card.
-- **Live TV Screen Mirror (Phone Preview via ADB)**: Watch your Android TV screen live inside Remok (works over Wi-Fi and 5G Tailscale without extra TV apps, with built-in mini remote controls; DRM-protected apps like Netflix show a blank frame due to Android TV hardware DRM).
-- **Demo Mode**: Preview and test the full remote UI and Remok AI before connecting a TV.
-- **Custom Remok AI Chat + Voice Mic**: Speak with Android Speech-to-Text (`Mic`) or type multi-step natural-language TV tasks (and Telugu-English shorthand like `play`, `penchu`, `thagginchu`, `lo`, `chesi`):
-  - `"Open YouTube and play Naatu Naatu"`
-  - `"Open Crunchyroll and search Solo Leveling"`
-  - `"List my installed TV apps"`
-  - `"What's playing?"` / `"Clear background apps"` / `"Volume up 4 and mute"`
-- **Wake-on-LAN (Deep Sleep Power ON)**: Auto-detects your TV's MAC address when ADB connects and wakes sleeping TVs over Wi-Fi with UDP magic packets.
-- **Direct Phone → TV ADB (Zero PC Required)**:
-  - **Now Playing Media Titles & App State** (`dumpsys media_session`)
-  - **TV RAM Monitor & Background App Cleaner** (force-stop unused apps while protecting TV launchers & VPNs)
-  - **Installed TV Apps Browser**: Search, open, and pin any app installed on your TV to your Favorites grid
-  - **Direct Media Cast**: Pick a photo, video, or audio file on your phone and cast it straight to your TV over local HTTP
-- **Smart Tailscale Auto-Switch (Optional Remote Access)**:
-  - Automatically detects if Tailscale (`100.64.0.0/10`) is active on your phone and lets you save your TV's Tailscale IP for controlling your TV over 5G from anywhere without a PC.
-- **In-App OTA Updates (GitHub Releases)**:
-  - Automatically checks GitHub Releases on startup, app resume (`ON_RESUME`), and periodic background checks, notifies users with an in-app 1-tap **Install** banner + progress bar, and installs consistently signed updates seamlessly.
+| Pro Remok AI (Tenglish + Gemini) | Apps Browser & Direct Cast | Live TV State & Settings |
+| :---: | :---: | :---: |
+| ![Remok AI Chat](screenshots/03-remok-ai.png) | ![Apps and Cast](screenshots/04-apps-cast.png) | ![Settings and ADB](screenshots/05-settings-wol-ota.png) |
 
 ---
 
-## Publishing OTA Updates (For Repo Owner)
+## Key Features
 
-Once you push this repo to GitHub (`owner/repo`):
-1. Set `DEFAULT_GITHUB_REPO = "owner/repo"` in `app/src/main/java/com/sarada/tvremote/data/OtaUpdater.kt` (pre-configured automatically for `SaradaBabai/remok`).
-2. Whenever you push fixes or new features, bump `versionCode` / `versionName` in `app/build.gradle.kts`, then tag & push:
-   ```bash
-   git add .
-   git commit -m "Release v2.1: bug fixes"
-   git tag v2.1
-   git push origin main --tags
-   ```
-3. The included GitHub Actions workflow (`.github/workflows/release.yml`) automatically builds `app-debug.apk` and creates the GitHub Release — every installed user gets the **Update Available** notification in the app automatically!
+### 1. Live TV Power Telemetry & Smart Controls
+- **3-State Live Power Pill**: Instantly see whether your TV is **`● TV ON` (Awake)**, **`◐ STANDBY` (Screen OFF)**, or **`○ OFFLINE`**, combining Android TV Remote v2 (`remote_start`) and ADB (`dumpsys power` / `dumpsys display`).
+- **Live Telemetry Bar**: Displays foreground app / playing media title, live volume readout (`🔊 Vol` / `🔇 Muted`), ADB readiness, and active Sleep Timer countdown.
+- **Smart Adaptive Power Button**: Turns into **`Wake`** during TV Standby and triggers **Wake-on-LAN (`WOL`)** automatically when the TV is Offline.
+- **Ergonomic Remote Deck**: Flanking **Volume** (with live level) & **Channel** rockers, **D-Pad**, **Keypad (`123`)**, **Magic Touchpad** (`Glide • Tap OK • 2x Back • Hold Menu`), **Media Transport**, **Color Keys**, and **Sleep Timer** (`15m / 30m / 45m / 60m` auto-off).
+
+### 2. Zero-TV-Lag Live Screen Mirror (`remok-agent.dex`)
+- **`TV Safe` Mode (Default — Zero TV Stutter)**: Uses low-priority (`nice -n 15`) pipelined `SurfaceControl.captureDisplay` + direct mobile `SurfaceView.lockHardwareCanvas()` rendering so **TV 4K playback stays 100% smooth for the audience** without CPU/RAM thrashing (`0%` `MediaCodec` overhead on TV).
+- **`480p Safe` & Hardware H.264 Modes (`360p / 480p / 720p H.264`)**: Supports hardware AVC encoders (including `OMX.MTK.VIDEO.ENCODER.AVC` via Baseline/Level 3.1) as well as software/screenrecord fallbacks.
+- **Interactive Controls Inside Live Mirror**:
+  - **Direct Touch-to-Tap & Swipe** directly on the live TV video (`Tap ON/OFF`)
+  - **Full-Screen Landscape Mode** (config-safe rotation + swipe Back to return to compact view)
+  - **Inline Live Typing Bar (`⌨️ Type`)** with `KEYCODE_ENTER` search submission (avoids triggering Google Voice Assistant)
+  - **Quick TV App Switcher (`📱 Apps`)**, **Live Resync (`↻`)**, Playback, Volume, Mute, HDMI, and Power controls
+  - **Standby Screen Guard**: Displays a **`Turn ON TV`** prompt inside Live Mirror if the TV is currently in Standby.
+
+### 3. Pro Remok AI (Offline Tenglish + Optional Gemini Brain)
+- **Works 100% Offline (No API Key Required)**: Understands natural English & Tenglish commands (`"TV ON or Standby?"`, `"What's playing?"`, `"Boost TV RAM"`, `"Sleep TV in 30m"`, `"Night mode"`, `"Open YouTube and play..."`, `"Volume up 4 and mute"`).
+- **Optional Gemini 2.5 Flash Integration**: Add an optional Gemini API key inside Settings (masked/hidden) to give Remok AI full live TV context (`Power`, `Current App`, `Now Playing`, `Free RAM`, `Installed Apps`) for multi-step natural language commands.
+- **Voice Mic**: Tap the Mic button for hands-free Speech-to-Text control.
+
+### 4. Direct Phone → TV ADB, RAM Booster & Tailscale
+- **1-Tap TV RAM Booster (`⚡ Boost TV`)**: Force-stops unused background bloat apps directly from your phone (ideal for low-RAM TVs) while protecting TV launchers & VPN services.
+- **Installed TV Apps & Pinning**: Search, launch, and pin any app installed on your TV to your Favorites grid.
+- **Direct Media Cast**: Pick a local photo, video, or audio file on your phone and stream it straight to the TV over local HTTP.
+- **Smart Tailscale Remote Access**: Auto-detects Tailscale (`100.64.0.0/10`) and saves your TV's Tailscale IP so everything (Remote, Live Mirror, RAM Booster, Apps) works over 5G from anywhere without a PC.
+- **Fast In-App OTA Updates**: Checks GitHub Releases (`SaradaBabai/remok`) on launch, resume, and every ~21 seconds while open, popping up a 1-tap signed installer (`remok.apk`).
 
 ---
 
-## Setup Guide for Users (100% Phone → TV, No PC)
+## Setup Guide (100% Phone → TV, No PC)
 
-### 1. Install the App
-Download the latest APK from **Releases** (`app-debug.apk`), allow **Install unknown apps** if prompted, and open **Remok**.
+### 1. Install Remok
+Download the latest signed **`remok.apk`** from [Releases](https://github.com/SaradaBabai/remok/releases), allow **Install unknown apps** if prompted, and open **Remok**.
 
 ### 2. Connect & Pair Your Android TV (One-Time)
 1. Connect your phone and Android TV to the **same Wi-Fi network**.
 2. Tap the **TV Connection Card** at the top of **Remok**.
-3. Tap **Scan** (uses Android mDNS `_androidtvremote2._tcp`) or enter your TV's local IP address (shown in TV **Settings → Network → Wi-Fi**).
-4. Enter the **6-character pairing code** shown on your TV screen.
+3. Tap **Scan** (`_androidtvremote2._tcp`) or enter your TV's IP address (**TV Settings → Network → Wi-Fi**).
+4. Enter the **6-character pairing PIN** shown on your TV screen.
 
-### 3. Enable Media Titles, RAM Cleaner, Installed Apps & Casting (One-Time, Optional)
-These deep features talk directly to your TV over ADB (`port 5555`):
-1. On your Android TV, open **Settings → System → About → Android TV OS build** and press **OK** 7 times until Developer options are enabled.
-2. Open **Settings → System → Developer options** and turn ON **USB debugging** (and **Network / Wireless debugging** if listed separately).
-3. In **Remok**, go to the **Settings** tab and tap **Connect TV ADB (No PC)**.
-4. Look at your TV screen — check **"Always allow from this computer"** and select **OK**.
+### 3. Enable Live Mirror, Media Titles, Boost RAM & Apps (One-Time)
+1. On your Android TV: **Settings → System → About → Android TV OS build** → press **OK** 7 times to unlock **Developer options**.
+2. In **Developer options**, enable **USB / Network debugging**.
+3. In **Remok → Settings**, tap **Connect TV ADB (No PC)** and accept **"Always allow from this computer"** on your TV screen.
 
-### 4. Control From Anywhere Without PC (Optional, via Tailscale)
-1. Install **Tailscale** on both your Android TV and your phone, and sign in with the same account.
-2. At home once, connect **Remok** to your TV over Wi-Fi (`Connect TV ADB`) — Remok automatically detects your TV's `100.x.x.x` Tailscale IP and saves it (or you can paste your TV's Tailscale IP inside **Settings → Tailscale Remote Access**).
-3. Turn on **Tailscale** on your phone while away on 5G to use Remote, Media Titles, and RAM Cleaner anywhere.
-
-> **Troubleshooting Note for Sony / Android TVs:** Some TVs kill background VPN apps during standby. On your TV, exempt Tailscale from battery optimization and enable Always-On VPN (without "Block connections without VPN") so it stays reachable.
+### 4. Control From Anywhere via Tailscale (Optional)
+1. Install **Tailscale** on both your TV and phone using the same account.
+2. Connect **TV ADB** once on home Wi-Fi — Remok auto-detects and saves your TV's `100.x.x.x` Tailscale IP.
+3. Turn on Tailscale on your phone while away on 5G to use Remote, Live Screen, TV Power status, and Boost TV anywhere.
 
 ---
 
 ## Building From Source
 
-Requirements: **JDK 17+** and **Android SDK 35** (or open directly in Android Studio).
+Requirements: **JDK 17+** and **Android SDK 35** (or Android Studio).
 
 ```bash
-# Windows
+# Windows (Debug APK)
 .\gradlew.bat assembleDebug
 
-# macOS / Linux
-./gradlew assembleDebug
+# Windows (Signed Release APK with keystore.properties)
+.\gradlew.bat assembleRelease
 ```
 
-Generated APK path:
-`app/build/outputs/apk/debug/app-debug.apk`
+Signing keys and `keystore.properties` are excluded via `.gitignore`.
