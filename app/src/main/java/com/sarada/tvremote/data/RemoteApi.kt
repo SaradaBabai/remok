@@ -74,6 +74,7 @@ data class TvDetails(
     val adbError: String?,
     val backgroundApps: List<BackgroundApp>,
     val appHistory: List<AppHistoryEntry>,
+    val isScreenOn: Boolean? = null,
 )
 
 data class ChatResponse(
@@ -126,6 +127,12 @@ class RemoteApi(context: Context) {
         set(value) {
             val clean = value?.trim()?.ifBlank { null }
             prefs.edit().putString("tailscale_tv_ip", clean).apply()
+        }
+
+    var geminiApiKey: String
+        get() = prefs.getString("gemini_api_key", "") ?: ""
+        set(value) {
+            prefs.edit().putString("gemini_api_key", value.trim()).apply()
         }
 
     var sessionToken: String?

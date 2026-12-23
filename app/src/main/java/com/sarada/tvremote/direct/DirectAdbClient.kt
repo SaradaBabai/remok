@@ -366,11 +366,25 @@ class DirectAdbClient(context: Context) {
     private suspend fun safeShell(cmd: String): String =
         safeShellRaw(cmd).toString(Charsets.UTF_8)
 
+    suspend fun isScreenAwake(): Boolean? {
+        return try {
+            val out = safeShell("dumpsys power | grep -iE 'mWakefulness=|Display Power'; dumpsys display | grep -i 'Display State='")
+            when {
+                "mWakefulness=Awake" in out || "Display State=ON" in out -> true
+                "mWakefulness=Asleep" in out || "mWakefulness=Dozing" in out || "Display State=OFF" in out -> false
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun getTvDetails(foregroundPkg: String?): TvDetails {
         val memOut = safeShell("cat /proc/meminfo | head -n 5")
         val mediaOut = safeShell("dumpsys media_session")
         val userOut = safeShell("pm list packages -3")
         val procsOut = safeShell("dumpsys meminfo -c")
+        val screenAwake = isScreenAwake()
 
         // 1. Parse /proc/meminfo
         var totalKb = 0
@@ -449,6 +463,7 @@ class DirectAdbClient(context: Context) {
             adbError = null,
             backgroundApps = bgApps,
             appHistory = emptyList<AppHistoryEntry>(),
+            isScreenOn = screenAwake,
         )
     }
 

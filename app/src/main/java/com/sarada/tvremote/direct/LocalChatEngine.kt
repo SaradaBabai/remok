@@ -5,8 +5,11 @@ import com.sarada.tvremote.data.InstalledTvApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -15,9 +18,10 @@ data class LocalChatResult(
     val reply: String,
     val steps: List<String> = emptyList(),
     val suggestions: List<String> = emptyList(),
+    val sleepTimerMinutes: Int? = null, // >0 sets timer, -1 cancels timer
 )
 
-/** Unrestricted custom NOX AI engine running directly on the phone (Direct TV & Demo modes). */
+/** Pro Remok AI engine: Tenglish-native local command planner + optional Gemini Live context brain. */
 object LocalChatEngine {
     private val APP_ALIASES = listOf(
         Triple(listOf("youtube music", "yt music"), "https://music.youtube.com", "YouTube Music"),
@@ -33,11 +37,10 @@ object LocalChatEngine {
         Triple(listOf("spotify"), "https://open.spotify.com", "Spotify"),
         Triple(listOf("play store", "google play", "playstore"), "com.android.vending", "Google Play Store"),
         Triple(listOf("apple tv", "appletv"), "com.apple.atve.sony.appletv", "Apple TV"),
-        Triple(listOf("crunchyroll", "crunchy"), "com.crunchyroll.crunchyroid", "Crunchyroll"),
         Triple(listOf("cloudstream", "cloudstream3"), "com.lagradost.cloudstream3", "CloudStream3"),
         Triple(listOf("vlc", "vlc player"), "org.videolan.vlc", "VLC"),
         Triple(listOf("downloader"), "com.esaba.downloader", "Downloader"),
-        Triple(listOf("ahaflix", "aha"), "com.ahaflix.androidtv", "Ahaflix"),
+        Triple(listOf("aha", "ahaflix"), "com.ahaflix.androidtv", "Aha"),
         Triple(listOf("settings", "tv settings"), "KEYCODE_SETTINGS", "Settings"),
     )
 
@@ -58,10 +61,6 @@ object LocalChatEngine {
         Triple(listOf("captions", "subtitles", "cc"), "KEYCODE_CAPTIONS", "Toggled Subtitles"),
         Triple(listOf("all apps", "app drawer"), "KEYCODE_ALL_APPS", "Opened Apps Drawer"),
         Triple(listOf("assistant", "voice assistant", "mic"), "KEYCODE_ASSIST", "Triggered Assistant"),
-        Triple(listOf("red button", "red key"), "KEYCODE_PROG_RED", "Pressed Red"),
-        Triple(listOf("green button", "green key"), "KEYCODE_PROG_GREEN", "Pressed Green"),
-        Triple(listOf("yellow button", "yellow key"), "KEYCODE_PROG_YELLOW", "Pressed Yellow"),
-        Triple(listOf("blue button", "blue key"), "KEYCODE_PROG_BLUE", "Pressed Blue"),
         Triple(listOf("channel up", "ch up"), "KEYCODE_CHANNEL_UP", "Channel Up"),
         Triple(listOf("channel down", "ch down"), "KEYCODE_CHANNEL_DOWN", "Channel Down"),
     )
@@ -115,7 +114,10 @@ object LocalChatEngine {
             Regex("""\bpenchu\b""") to "up",
             Regex("""\bthagginchu\b""") to "down",
             Regex("""\bsound\b""") to "volume",
-            Regex("""\bvellu\b""") to "",
+            Regex("""\bslow\s+ga\s+undi\b""") to "boost ram",
+            Regex("""\blag\s+avutundi\b""") to "boost ram",
+            Regex("""\bclean\s+chey\b""") to "clear ram",
+            Regex("""\bunda\b""") to "status",
             Regex("""\blo\b""") to " in ",
             Regex("""\bchesi\b""") to "and",
             Regex("""\bmariyu\b""") to "and",
@@ -165,7 +167,7 @@ object LocalChatEngine {
         for (p in rawParts) {
             val t = p.trim(' ', '.', ',')
             if (t.isEmpty()) continue
-            val m = Regex("""^(.+?)\s+\band\b\s+((?:volume|vol|mute|unmute|pause|resume|home|back|up|down|left|right|hdmi).+)$""").find(t)
+            val m = Regex("""^(.+?)\s+\band\b\s+((?:volume|vol|mute|unmute|pause|resume|home|back|up|down|left|right|hdmi|sleep|boost|clear).+)$""").find(t)
             if (m != null) {
                 out.add(m.groupValues[1].trim())
                 out.add(m.groupValues[2].trim())
@@ -176,44 +178,96 @@ object LocalChatEngine {
         return out
     }
 
+    private suspend fun askGeminiPlanner(
+        userPrompt: String,
+        apiKey: String,
+        tvStatusSummary: String,
+        appNames: List<String>,
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank()) return@withContext null
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+        val sys = """
+You are Remok AI, a smart Android TV copilot inside the Remok Android app.
+Live TV Context: $tvStatusSummary
+Installed Apps: ${appNames.take(25).joinToString(", ")}
+
+Respond ONLY with valid JSON:
+{
+  "reply": "Short helpful reply (Tenglish or English matching user)",
+  "actions": [
+    {"type": "launch", "target": "app name or package"},
+    {"type": "youtube_play", "query": "video search query"},
+    {"type": "in_app_search", "app": "app name", "query": "search text"},
+    {"type": "key", "code": "KEYCODE_MEDIA_PLAY_PAUSE|KEYCODE_POWER|KEYCODE_MUTE|KEYCODE_HOME|KEYCODE_BACK|KEYCODE_VOLUME_UP|KEYCODE_VOLUME_DOWN|KEYCODE_DPAD_CENTER"},
+    {"type": "repeat_key", "code": "KEYCODE_VOLUME_DOWN", "count": 4},
+    {"type": "type", "text": "text to type"},
+    {"type": "boost_ram"},
+    {"type": "sleep_timer", "minutes": 30}
+  ],
+  "suggestions": ["short follow-up 1", "short follow-up 2"]
+}
+If the user only asks a question (e.g. is TV on? what's playing? free RAM?), answer cleanly from Live TV Context with empty "actions".
+        """.trimIndent()
+
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", "$sys\n\nUser: $userPrompt")))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.15)
+                put("responseMimeType", "application/json")
+            })
+        }
+
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 7000
+            readTimeout = 10000
+            setRequestProperty("Content-Type", "application/json")
+        }
+        try {
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+            if (conn.responseCode !in 200..299) return@withContext null
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val json = JSONObject(body)
+            val text = json.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?.optJSONObject(0)
+                ?.optString("text", "")
+                ?.trim()
+                ?: return@withContext null
+            val cleanJson = text.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            JSONObject(cleanJson)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     suspend fun handle(
         message: String,
         directTv: DirectTvClient,
         installedApps: List<InstalledTvApp> = emptyList(),
         demoMode: Boolean = false,
         directAdb: DirectAdbClient? = null,
+        geminiApiKey: String = "",
     ): LocalChatResult {
         val raw = message.trim()
         if (raw.isBlank()) {
             return LocalChatResult(
-                reply = "Ask Remok AI to open any TV app, search a movie/song, control keys, or check status.",
-                suggestions = listOf("Open YouTube and play Naatu Naatu", "Open VLC", "Volume up 4"),
+                reply = "Ask Remok AI to check TV ON/Standby, boost RAM, set a sleep timer, or launch & search apps.",
+                suggestions = listOf("TV ON or Standby?", "What's playing?", "Boost TV RAM", "Sleep TV in 30m"),
             )
         }
-        val norm = normalizeTenglish(raw)
 
         val effectiveApps = if (installedApps.isEmpty() && !demoMode && directAdb?.state?.value?.connected == true) {
             try { directAdb.listInstalledApps() } catch (_: Exception) { emptyList() }
         } else installedApps
-
-        if (Regex("""^(?:hi|hello|hey|help|what can you do)$""").matches(norm)) {
-            return LocalChatResult(
-                reply = if (demoMode) "Remok AI (Demo Mode) ready! Try chaining commands or launching any app."
-                else "Remok AI (Direct TV Mode) ready! Works without PC — control apps, check media titles, clear TV RAM, and chain actions.",
-                suggestions = listOf("What's playing?", "Clear background apps", "Open Crunchyroll and search Solo Leveling"),
-            )
-        }
-
-        if (Regex("""\b(pc|computer|laptop|desktop|shutdown|shut down)\b""").containsMatchIn(norm)) {
-            return LocalChatResult(
-                reply = if (demoMode) "Demo: PC power controls require PC bridge connection."
-                else "PC is offline/unreachable from this phone right now, so PC power requires home Wi-Fi or your Anywhere tunnel URL.",
-            )
-        }
-
-        val steps = mutableListOf<String>()
-        val replies = mutableListOf<String>()
-        val suggestions = mutableListOf<String>()
 
         suspend fun sendKeyN(code: String, count: Int = 1) {
             if (demoMode) return
@@ -237,11 +291,201 @@ object LocalChatEngine {
             return if (demoMode) "Demo: Opened $label" else "Opened $label"
         }
 
+        // Gather live TV snapshot for both Gemini & local status checks
+        suspend fun buildStatusSummary(): String {
+            val st = directTv.state.value
+            val adbConnected = directAdb?.state?.value?.connected == true
+            val adbAwake = if (!demoMode && adbConnected) directAdb?.isScreenAwake() else null
+            val powerState = st.isOn ?: adbAwake
+            val pwrLabel = when (powerState) {
+                true -> "TV ON (Awake)"
+                false -> "Standby (Screen OFF)"
+                null -> if (demoMode) "TV ON (Demo)" else if (st.state == "connected") "Connected" else "Offline"
+            }
+            val det = if (!demoMode && adbConnected) {
+                try { directAdb?.getTvDetails(st.currentApp) } catch (_: Exception) { null }
+            } else null
+            val parts = mutableListOf("Power: $pwrLabel")
+            val app = det?.foregroundName ?: st.currentApp?.substringAfterLast('.')
+            if (!app.isNullOrBlank()) parts.add("App: $app")
+            if (!det?.nowPlayingTitle.isNullOrBlank()) {
+                parts.add("Playing: ${det?.nowPlayingTitle} (${det?.nowPlayingState ?: "ACTIVE"})")
+            }
+            if (st.volumeLevel != null) {
+                parts.add("Volume: ${st.volumeLevel}${if (st.muted == true) " (Muted)" else ""}")
+            }
+            if (det?.ramFreeMb != null && det.ramTotalMb != null) {
+                parts.add("Free RAM: ${det.ramFreeMb}/${det.ramTotalMb} MB")
+            }
+            return parts.joinToString(" • ")
+        }
+
+        // Optional Gemini Pro Planner (runs only when user added Gemini API key in Settings)
+        if (geminiApiKey.isNotBlank()) {
+            val summary = buildStatusSummary()
+            val plan = askGeminiPlanner(raw, geminiApiKey, summary, effectiveApps.map { it.name })
+            if (plan != null) {
+                val aiSteps = mutableListOf<String>()
+                var sleepMin: Int? = null
+                val actions = plan.optJSONArray("actions")
+                if (actions != null) {
+                    for (i in 0 until actions.length()) {
+                        val a = actions.optJSONObject(i) ?: continue
+                        when (a.optString("type")) {
+                            "launch" -> {
+                                val tgt = a.optString("target")
+                                val hit = matchApp(tgt, effectiveApps)
+                                if (hit != null) {
+                                    aiSteps.add(launchTarget(hit.first, hit.second))
+                                } else if ('.' in tgt || "://" in tgt) {
+                                    aiSteps.add(launchTarget(tgt, tgt))
+                                }
+                            }
+                            "youtube_play" -> {
+                                val q = a.optString("query").trim()
+                                if (q.isNotEmpty()) {
+                                    val found = if (demoMode) null else searchYouTubeVideo(q)
+                                    if (found != null) {
+                                        launchTarget("https://www.youtube.com/watch?v=${found.first}", "YouTube")
+                                        aiSteps.add("Playing \"${found.second}\"")
+                                    } else {
+                                        launchTarget("https://www.youtube.com", "YouTube")
+                                        if (!demoMode) {
+                                            delay(1800)
+                                            directTv.sendText(q)
+                                            delay(160)
+                                            directTv.sendKey("KEYCODE_ENTER")
+                                        }
+                                        aiSteps.add("Searched YouTube: \"$q\"")
+                                    }
+                                }
+                            }
+                            "in_app_search" -> {
+                                val appHit = matchApp(a.optString("app"), effectiveApps)
+                                val q = a.optString("query").trim()
+                                if (appHit != null) aiSteps.add(launchTarget(appHit.first, appHit.second))
+                                if (!demoMode && q.isNotEmpty()) {
+                                    delay(1800)
+                                    directTv.sendText(q)
+                                    delay(160)
+                                    directTv.sendKey("KEYCODE_ENTER")
+                                    aiSteps.add("Typed \"$q\"")
+                                }
+                            }
+                            "key" -> {
+                                val c = a.optString("code")
+                                if (c.startsWith("KEYCODE_")) {
+                                    sendKeyN(c)
+                                    aiSteps.add(c.removePrefix("KEYCODE_"))
+                                }
+                            }
+                            "repeat_key" -> {
+                                val c = a.optString("code")
+                                val cnt = a.optInt("count", 1).coerceIn(1, 15)
+                                if (c.startsWith("KEYCODE_")) {
+                                    sendKeyN(c, cnt)
+                                    aiSteps.add("${c.removePrefix("KEYCODE_")} ${cnt}x")
+                                }
+                            }
+                            "type" -> {
+                                val t = a.optString("text")
+                                if (!demoMode && t.isNotBlank()) directTv.sendText(t)
+                                aiSteps.add("Typed \"$t\"")
+                            }
+                            "boost_ram" -> {
+                                if (!demoMode && directAdb?.state?.value?.connected == true) {
+                                    val stopped = directAdb.clearBackgroundApps(directTv.state.value.currentApp)
+                                    aiSteps.add("Boosted RAM ($stopped stopped)")
+                                }
+                            }
+                            "sleep_timer" -> {
+                                sleepMin = a.optInt("minutes", 30).coerceIn(-1, 240)
+                                aiSteps.add(if (sleepMin <= 0) "Cancelled Sleep Timer" else "Sleep Timer: ${sleepMin}m")
+                            }
+                        }
+                    }
+                }
+                val sugs = mutableListOf<String>()
+                val sugArr = plan.optJSONArray("suggestions")
+                if (sugArr != null) {
+                    for (i in 0 until minOf(3, sugArr.length())) {
+                        sugArr.optString(i).takeIf { it.isNotBlank() }?.let { sugs.add(it) }
+                    }
+                }
+                return LocalChatResult(
+                    reply = plan.optString("reply", summary).ifBlank { summary },
+                    steps = aiSteps,
+                    suggestions = sugs,
+                    sleepTimerMinutes = sleepMin,
+                )
+            }
+        }
+
+        val norm = normalizeTenglish(raw)
+
+        if (Regex("""^(?:hi|hello|hey|help|what can you do)$""").matches(norm)) {
+            return LocalChatResult(
+                reply = if (demoMode) "Remok AI (Demo) ready! Check TV status, boost RAM, set sleep timers, or launch apps."
+                else "Remok AI ready! Ask 'TV ON or Standby?', 'Boost TV RAM', 'Sleep TV in 30m', or open/search any app.",
+                suggestions = listOf("TV ON or Standby?", "What's playing?", "Boost TV RAM", "Sleep TV in 30m"),
+            )
+        }
+
+        if (Regex("""\b(pc|computer|laptop|desktop)\b""").containsMatchIn(norm) && !Regex("""\btv\b""").containsMatchIn(norm)) {
+            return LocalChatResult(
+                reply = "PC is offline from this phone right now — connect your optional PC bridge in Settings for PC power.",
+            )
+        }
+
+        val steps = mutableListOf<String>()
+        val replies = mutableListOf<String>()
+        val suggestions = mutableListOf<String>()
+        var requestedSleepMin: Int? = null
+
         for (clause in splitClauses(norm)) {
-            if (Regex("""\b(clear|clean|kill|remove|free|close)\b.*\b(ram|memory|background|bg)\b""").containsMatchIn(clause)) {
+            // 1. TV ON / Standby / Status / What's playing
+            if (Regex("""\b(tv\s+(?:on|off|status)|on\s+in\s+status|what('?s| is)\s+playing|now\s+playing|current\s+app|tv\s+status|em\s+chustunnaru)\b""")
+                    .containsMatchIn(clause) || Regex("""^(?:is\s+tv\s+on|tv\s+on\s+or\s+(?:off|standby))$""").matches(clause)
+            ) {
+                val summary = buildStatusSummary()
+                steps.add("Checked live TV state")
+                replies.add(summary)
+                suggestions.addAll(listOf("Boost TV RAM", "Sleep TV in 30m"))
+                continue
+            }
+
+            // 2. Sleep Timer ("sleep tv in 30m", "30 min timer", "cancel sleep timer")
+            if (Regex("""\bsleep\b""").containsMatchIn(clause) || Regex("""\btimer\b""").containsMatchIn(clause)) {
+                if (Regex("""\b(cancel|stop|off|clear|remove)\b.*\btimer\b|\bcancel\s+sleep\b""").containsMatchIn(clause)) {
+                    requestedSleepMin = -1
+                    steps.add("Cancelled Sleep Timer")
+                    replies.add("Cancelled TV sleep timer.")
+                } else {
+                    val mins = extractCount(clause, defaultVal = 30, cap = 240)
+                    requestedSleepMin = mins
+                    steps.add("Sleep Timer: ${mins}m")
+                    replies.add("Set TV Sleep Timer for $mins minute(s) — TV will auto-off when finished.")
+                }
+                continue
+            }
+
+            // 3. Night mode routine
+            if (Regex("""\bnight\s*mode\b""").containsMatchIn(clause)) {
+                sendKeyN("KEYCODE_VOLUME_DOWN", 4)
+                requestedSleepMin = 30
+                steps.addAll(listOf("Volume -4", "Sleep Timer: 30m"))
+                replies.add("Night Mode enabled: lowered TV volume and set a 30-minute Sleep Timer.")
+                suggestions.addAll(listOf("Cancel sleep timer", "Mute TV"))
+                continue
+            }
+
+            // 4. Boost / Clear TV RAM
+            if (Regex("""\b(boost|clear|clean|kill|free)\b.*\b(ram|memory|background|bg|tv)\b""").containsMatchIn(clause)
+                || clause == "boost"
+            ) {
                 if (demoMode) {
-                    steps.add("Cleared RAM (Demo)")
-                    replies.add("Demo: Cleared background apps on TV.")
+                    steps.add("Boosted TV RAM (Demo)")
+                    replies.add("Demo: Cleared background bloat apps on TV.")
                 } else if (directAdb?.state?.value?.connected == true) {
                     val stopped = directAdb.clearBackgroundApps(directTv.state.value.currentApp)
                     val details = directAdb.getTvDetails(directTv.state.value.currentApp)
@@ -249,13 +493,14 @@ object LocalChatEngine {
                         " Free RAM: ${details.ramFreeMb}/${details.ramTotalMb} MB."
                     } else ""
                     steps.add("Stopped $stopped app(s)")
-                    replies.add("Stopped $stopped background app(s) directly from your phone!$ramInfo")
+                    replies.add("Boosted TV: stopped $stopped background app(s).$ramInfo")
                 } else {
-                    replies.add("Tap 'Connect TV ADB' in Settings first to clear TV RAM without PC.")
+                    replies.add("Connect TV ADB in Settings first to clear TV RAM.")
                 }
                 continue
             }
 
+            // 5. Close / Force-stop an app
             val closeM = Regex("""^(?:close|kill|force stop|stop|exit)\s+(.+)$""").find(clause)
             if (closeM != null) {
                 val appHit = matchApp(closeM.groupValues[1], effectiveApps)
@@ -278,50 +523,25 @@ object LocalChatEngine {
                 }
             }
 
-            if (Regex("""\b(what('?s| is) playing|now playing|current app|tv status)\b""").containsMatchIn(clause)) {
-                val st = directTv.state.value
-                val pwr = when (st.isOn) {
-                    true -> "ON"
-                    false -> "Standby"
-                    null -> if (demoMode) "ON (Demo)" else "Unknown"
-                }
-                if (!demoMode && directAdb?.state?.value?.connected == true) {
-                    val det = directAdb.getTvDetails(st.currentApp)
-                    val parts = mutableListOf("TV: Direct (${st.host ?: ""}) • Power: $pwr")
-                    parts.add("App: ${det.foregroundName ?: st.currentApp ?: "—"}")
-                    if (!det.nowPlayingTitle.isNullOrBlank()) {
-                        parts.add("Playing: ${det.nowPlayingTitle} (${det.nowPlayingApp ?: ""})")
-                    }
-                    if (det.ramUsedMb != null && det.ramTotalMb != null) {
-                        parts.add("RAM: ${det.ramUsedMb}/${det.ramTotalMb} MB (${det.ramPercent}%)")
-                    }
-                    steps.add("Inspected TV + ADB")
-                    replies.add(parts.joinToString(" • "))
-                } else {
-                    steps.add("Inspected TV status")
-                    replies.add("TV (${if (demoMode) "Demo" else st.state}) • Power: $pwr • App: ${st.currentApp ?: "YouTube"}")
-                }
-                continue
-            }
-
+            // 6. List installed TV apps
             if (Regex("""\b(list|show|all)\b.*\b(installed|tv apps|my apps)\b""").containsMatchIn(clause)) {
                 if (effectiveApps.isEmpty()) {
-                    replies.add("Connect Direct TV ADB in Settings (no PC needed!) to list all installed TV apps.")
+                    replies.add("Connect TV ADB in Settings to list all installed TV apps.")
                 } else {
                     val sample = effectiveApps.take(15).joinToString(", ") { it.name }
                     replies.add("Found ${effectiveApps.size} TV apps: $sample")
-                    suggestions.addAll(effectiveApps.take(4).map { "Open ${it.name}" })
+                    suggestions.addAll(effectiveApps.take(3).map { "Open ${it.name}" })
                 }
                 steps.add("Listed TV apps")
                 continue
             }
 
-            // Compound "<app> (and) search/play <query>" OR "<app> in <query> search/play"
+            // 7. Compound "<app> and play/search <query>" (uses KEYCODE_ENTER — never triggers Voice Assistant!)
             val cmp1 = Regex("""^(?:open|launch|start|use|in|on)?\s*(.+?)\s+(?:in\s+)?(?:and\s+)?(?:play|search(?:\s+for)?|watch|find)\s+(.+)$""").find(clause)
             val cmp2 = Regex("""^(?:in|on|open)?\s*([a-z0-9_. ]+?)\s+(?:open\s+)?(?:in|and)\s+(.+?)\s+(?:play|search|watch|find)$""").find(clause)
             val appPart = cmp1?.groupValues?.get(1)?.trim() ?: cmp2?.groupValues?.get(1)?.trim()
             val queryPart = (cmp1?.groupValues?.get(2) ?: cmp2?.groupValues?.get(2))?.trim(' ', '.', '!', '?', ',')
-            val matchedCmp = if (!appPart.isNullOrBlank() && !queryPart.isNullOrBlank()) matchApp(appPart, installedApps) else null
+            val matchedCmp = if (!appPart.isNullOrBlank() && !queryPart.isNullOrBlank()) matchApp(appPart, effectiveApps) else null
 
             if (matchedCmp != null && queryPart != null) {
                 val (target, label) = matchedCmp
@@ -339,19 +559,18 @@ object LocalChatEngine {
                 val openMsg = launchTarget(target, label)
                 steps.add(openMsg)
                 if (!demoMode) {
-                    delay(2000)
-                    directTv.sendKey("KEYCODE_SEARCH")
-                    delay(500)
+                    delay(1800)
                     directTv.sendText(queryPart)
+                    delay(160)
                     directTv.sendKey("KEYCODE_ENTER")
                 }
-                steps.add("Searched \"$queryPart\"")
-                replies.add("$openMsg and searched \"$queryPart\".")
+                steps.add("Submitted \"$queryPart\"")
+                replies.add("$openMsg and entered \"$queryPart\".")
                 suggestions.addAll(listOf("OK", "Pause", "Back"))
                 continue
             }
 
-            // Play on YouTube fallback
+            // 8. Play on YouTube fallback
             val playM = Regex("""^(?:open\s+(?:youtube|yt)\s*(?:and|,)?\s*)?(?:play|watch|put\s+on|search(?:\s+for)?)\s+(.+)$""").find(clause)
             if (playM != null && !Regex("""^(?:play|pause|resume|next|prev|previous)$""").matches(clause)) {
                 val q = playM.groupValues[1].replace(Regex("""\b(on|in)\s+(youtube|yt)\b"""), "").trim(' ', '.', '!', '?', ',')
@@ -364,23 +583,22 @@ object LocalChatEngine {
                     } else {
                         val openMsg = launchTarget("https://www.youtube.com", "YouTube")
                         if (!demoMode) {
-                            delay(2000)
-                            directTv.sendKey("KEYCODE_SEARCH")
-                            delay(500)
+                            delay(1800)
                             directTv.sendText(q)
+                            delay(160)
                             directTv.sendKey("KEYCODE_ENTER")
                         }
                         steps.addAll(listOf(openMsg, "Searched \"$q\""))
-                        replies.add("$openMsg and searched \"$q\".")
+                        replies.add("$openMsg and entered \"$q\".")
                     }
                     suggestions.addAll(listOf("Pause", "Volume up 3"))
                     continue
                 }
             }
 
-            // Open any app
+            // 9. Open any app
             if (Regex("""\b(open|launch|start|switch to|run)\b""").containsMatchIn(clause)) {
-                val m = matchApp(clause, installedApps)
+                val m = matchApp(clause, effectiveApps)
                 if (m != null) {
                     val msg = launchTarget(m.first, m.second)
                     steps.add(msg)
@@ -408,7 +626,7 @@ object LocalChatEngine {
                 continue
             }
 
-            if (Regex("""\b(turn off tv|power off tv|tv off|switch off tv|sleep tv|turn on tv|power on tv|tv on|wake tv)\b""").containsMatchIn(clause)) {
+            if (Regex("""\b(turn off tv|power off tv|tv off|switch off tv|shutdown tv|shut down tv|turn on tv|power on tv|wake tv)\b""").containsMatchIn(clause)) {
                 sendKeyN("KEYCODE_POWER")
                 steps.add("TV Power Toggle")
                 replies.add("Sent Power toggle to your TV.")
@@ -461,28 +679,26 @@ object LocalChatEngine {
             }
             if (matchedDir) continue
 
-            // Bare app name fallback
-            val bareMatch = matchApp(clause, installedApps)
+            val bareMatch = matchApp(clause, effectiveApps)
             if (bareMatch != null) {
                 val msg = launchTarget(bareMatch.first, bareMatch.second)
                 steps.add(msg)
                 replies.add("$msg on your TV.")
                 suggestions.addAll(listOf("OK", "Back"))
-                continue
             }
         }
 
-        if (replies.isNotEmpty()) {
+        if (replies.isEmpty()) {
             return LocalChatResult(
-                reply = replies.joinToString(" "),
-                steps = steps,
-                suggestions = suggestions.distinct().take(4),
+                reply = "Try: 'TV ON or Standby?', 'Boost TV RAM', 'Sleep TV in 30m', or add an optional Gemini Key in Settings for full Tenglish AI.",
+                suggestions = listOf("TV ON or Standby?", "What's playing?", "Boost TV RAM"),
             )
         }
-
         return LocalChatResult(
-            reply = "I can run \"$raw\" on YouTube or type it directly onto your TV — pick an option below or combine any app + action!",
-            suggestions = listOf("Play $raw on YouTube", "Type $raw", "Volume up 3"),
+            reply = replies.joinToString(" "),
+            steps = steps.distinct(),
+            suggestions = suggestions.distinct().take(4),
+            sleepTimerMinutes = requestedSleepMin,
         )
     }
 }

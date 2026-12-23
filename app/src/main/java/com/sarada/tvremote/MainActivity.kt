@@ -292,6 +292,22 @@ private fun TvRemoteApp(
     var lastOtaCheckMs by remember { mutableLongStateOf(0L) }
     var lastAutoPromptedOtaTag by rememberSaveable { mutableStateOf("") }
     var wolMacInput by remember { mutableStateOf(WakeOnLan.savedMac(context)) }
+    var geminiKeyState by remember { mutableStateOf(api.geminiApiKey) }
+    var sleepRemainingSec by rememberSaveable { mutableIntStateOf(0) }
+    var sleepTimerArmed by rememberSaveable { mutableStateOf(false) }
+    var showSleepDialog by remember { mutableStateOf(false) }
+
+    fun applySleepTimerMinutes(mins: Int) {
+        if (mins <= 0) {
+            sleepTimerArmed = false
+            sleepRemainingSec = 0
+            infoBanner = "TV Sleep Timer cancelled."
+        } else {
+            sleepTimerArmed = true
+            sleepRemainingSec = mins * 60
+            infoBanner = "TV Sleep Timer set for $mins minute(s)."
+        }
+    }
 
     fun checkOtaSilently(force: Boolean = false) {
         val now = System.currentTimeMillis()
@@ -349,11 +365,12 @@ private fun TvRemoteApp(
         mutableStateListOf(
             ChatBubble(
                 isUser = false,
-                text = "Hi! I'm Remok AI. Ask me to open any TV app, search inside apps, chain commands, clean RAM, or control your PC — no fixed scripts needed!",
+                text = "Hi! I'm Remok AI. Check TV ON/Standby status, boost RAM, set a Sleep Timer, or control & search apps in Tenglish or English.",
                 suggestions = listOf(
-                    "Open Crunchyroll and search Solo Leveling",
-                    "List my installed TV apps",
-                    "Open YouTube and play Naatu Naatu",
+                    "TV ON or Standby?",
+                    "What's playing?",
+                    "Boost TV RAM",
+                    "Sleep TV in 30m",
                 ),
             )
         )
@@ -369,7 +386,11 @@ private fun TvRemoteApp(
         pcStatus?.tvName ?: directState.tvName ?: "Remok TV"
     }
     val effectiveHost = if (useDirect) directState.host else pcStatus?.host
-    val effectiveIsOn = if (useDirect) directState.isOn else pcStatus?.isOn
+    val effectiveIsOn: Boolean? = when {
+        demoMode && effectiveTvState != "connected" -> true
+        useDirect -> directState.isOn ?: tvDetails?.isScreenOn
+        else -> pcStatus?.isOn ?: tvDetails?.isScreenOn
+    }
     val effectiveAppName = if (useDirect) {
         directState.currentApp?.substringAfterLast('.')?.replaceFirstChar { it.uppercase() }
     } else {
@@ -644,7 +665,15 @@ private fun TvRemoteApp(
                 }
             }
             try {
-                val res = LocalChatEngine.handle(prompt, directTv, installedApps, demoMode = demoMode, directAdb = directAdb)
+                val res = LocalChatEngine.handle(
+                    message = prompt,
+                    directTv = directTv,
+                    installedApps = installedApps,
+                    demoMode = demoMode,
+                    directAdb = directAdb,
+                    geminiApiKey = geminiKeyState,
+                )
+                res.sleepTimerMinutes?.let { applySleepTimerMinutes(it) }
                 chatMessages.add(
                     ChatBubble(
                         isUser = false,
@@ -720,6 +749,54 @@ private fun TvRemoteApp(
         }
     }
 
+    LaunchedEffect(sleepRemainingSec, sleepTimerArmed) {
+        if (sleepTimerArmed && sleepRemainingSec > 0) {
+            delay(1000)
+            sleepRemainingSec -= 1
+        } else if (sleepTimerArmed && sleepRemainingSec <= 0) {
+            sleepTimerArmed = false
+            if (effectiveIsOn != false && !demoMode) {
+                runTvAction({ api.sendKey("KEYCODE_POWER") }, { directTv.sendKey("KEYCODE_POWER") })
+            }
+            infoBanner = "TV Sleep Timer finished — turned off TV."
+        }
+    }
+
+    fun boostTvRam() {
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (demoMode && effectiveTvState != "connected") {
+            infoBanner = "Demo: Stopped 4 background apps & boosted TV RAM."
+            return
+        }
+        scope.launch {
+            try {
+                if (!useDirect && pcOnline) {
+                    val count = api.clearBackgroundApps()
+                    infoBanner = "Boosted TV: stopped $count background app(s)."
+                    refreshDetails()
+                } else {
+                    val h = directState.host
+                        ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+                        ?: directTv.savedHost
+                        ?: effectiveHost
+                    if (!directAdb.state.value.connected && !h.isNullOrBlank()) {
+                        directAdb.connect(h)
+                    }
+                    if (!directAdb.state.value.connected) {
+                        infoBanner = "Connect TV ADB in Settings first to boost TV RAM."
+                        return@launch
+                    }
+                    val count = directAdb.clearBackgroundApps(directState.currentApp)
+                    refreshDetails()
+                    val freeTxt = tvDetails?.ramFreeMb?.let { " (${it} MB free)" } ?: ""
+                    infoBanner = "Boosted TV: stopped $count background app(s)$freeTxt."
+                }
+            } catch (e: Exception) {
+                errorBanner = e.message
+            }
+        }
+    }
+
     Scaffold(
         containerColor = ExpressiveColors.Bg,
         bottomBar = {
@@ -764,9 +841,12 @@ private fun TvRemoteApp(
                 tvState = if (isSearching) "searching" else effectiveTvState,
                 tvHost = effectiveHost,
                 isOn = if (demoMode && effectiveTvState != "connected") true else effectiveIsOn,
-                appName = if (demoMode && effectiveTvState != "connected") "YouTube (Demo)" else effectiveAppName,
+                appName = if (demoMode && effectiveTvState != "connected") "YouTube (Demo)" else (tvDetails?.foregroundName ?: effectiveAppName),
+                nowPlayingTitle = if (demoMode && effectiveTvState != "connected") "Demo Video" else tvDetails?.nowPlayingTitle,
                 volLevel = effectiveVol,
                 muted = effectiveMuted,
+                adbConnected = directAdbState.connected || (tvDetails?.adbConnected == true),
+                sleepRemainingSec = sleepRemainingSec,
                 pcOnline = pcOnline,
                 useDirect = useDirect,
                 demoMode = demoMode,
@@ -778,7 +858,8 @@ private fun TvRemoteApp(
                         scope.launch { directTv.connectIfSaved() }
                     }
                 },
-                onOpenKeyboard = { showSmartKbdDialog = true },
+                onSleepClick = { showSleepDialog = true },
+                onMirrorClick = { showMirrorDialog = true },
                 onServerClick = { showServerDialog = true },
             )
 
@@ -890,9 +971,14 @@ private fun TvRemoteApp(
                         remoteSubTab = newSub
                     },
                     tvState = if (isSearching) "searching" else effectiveTvState,
+                    isTvOn = effectiveIsOn,
+                    volLevel = effectiveVol,
+                    muted = effectiveMuted,
+                    adbConnected = directAdbState.connected || (tvDetails?.adbConnected == true),
+                    sleepRemainingSec = sleepRemainingSec,
                     demoMode = demoMode,
-                    currentAppName = if (demoMode && effectiveTvState != "connected") "YouTube" else effectiveAppName,
-                    nowPlayingTitle = if (demoMode && effectiveTvState != "connected") "Naatu Naatu — Demo 4K" else tvDetails?.nowPlayingTitle,
+                    currentAppName = if (demoMode && effectiveTvState != "connected") "YouTube" else (tvDetails?.foregroundName ?: effectiveAppName),
+                    nowPlayingTitle = if (demoMode && effectiveTvState != "connected") "Live Preview (Demo)" else tvDetails?.nowPlayingTitle,
                     nowPlayingState = if (demoMode && effectiveTvState != "connected") "PLAYING" else tvDetails?.nowPlayingState,
                     pinnedApps = pinnedApps,
                     onTogglePin = { name, target ->
@@ -910,7 +996,8 @@ private fun TvRemoteApp(
                     onOpenChatTab = { currentTab = NavTab.Chat },
                     onOpenKeyboard = { showSmartKbdDialog = true },
                     onOpenMirror = { showMirrorDialog = true },
-                    onVoiceCommand = { launchVoiceCommand() },
+                    onBoostRam = { boostTvRam() },
+                    onOpenSleepDialog = { showSleepDialog = true },
                     onPickCastFile = { mediaPicker.launch("*/*") },
                     onKey = { code ->
                         if (code == "KEYCODE_POWER" && effectiveTvState != "connected" && !demoMode) {
@@ -982,6 +1069,17 @@ private fun TvRemoteApp(
 
                 NavTab.Chat -> ChatScreen(
                     messages = chatMessages,
+                    geminiConfigured = geminiKeyState.isNotBlank(),
+                    onClearChat = {
+                        chatMessages.clear()
+                        chatMessages.add(
+                            ChatBubble(
+                                isUser = false,
+                                text = "Chat cleared. Ask Remok AI to check TV ON/Standby, boost RAM, set Sleep Timer, or launch apps.",
+                                suggestions = listOf("TV ON or Standby?", "What's playing?", "Boost TV RAM", "Sleep TV in 30m"),
+                            )
+                        )
+                    },
                     onSend = { prompt -> submitAiPrompt(prompt) },
                     onVoiceCommand = { launchVoiceCommand() },
                     onConfirmPcAction = { action ->
@@ -1006,7 +1104,14 @@ private fun TvRemoteApp(
                         useDirect = useDirect,
                         directState = directState,
                         directAdbConnected = directAdbState.connected,
+                        isTvOn = effectiveIsOn,
                         details = tvDetails,
+                        geminiKey = geminiKeyState,
+                        onSaveGeminiKey = { key ->
+                            api.geminiApiKey = key
+                            geminiKeyState = api.geminiApiKey
+                            infoBanner = if (geminiKeyState.isBlank()) "Gemini key cleared — using offline Tenglish AI." else "Saved Gemini API key for Remok AI!"
+                        },
                         onRefresh = { scope.launch { refreshDetails() } },
                         onToggleAdb = {
                             scope.launch {
@@ -1278,6 +1383,7 @@ private fun TvRemoteApp(
             demoMode = demoMode,
             tvName = effectiveTvName,
             tvHost = targetMirrorHost,
+            isTvOn = effectiveIsOn,
             directAdb = directAdb,
             installedApps = installedApps,
             remoteConnected = (effectiveTvState == "connected") || (!useDirect && pcOnline),
@@ -1497,6 +1603,52 @@ private fun TvRemoteApp(
         )
     }
 
+    if (showSleepDialog) {
+        AlertDialog(
+            onDismissRequest = { showSleepDialog = false },
+            title = { Text("TV Sleep Timer") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (sleepRemainingSec > 0) {
+                            val m = sleepRemainingSec / 60
+                            val s = sleepRemainingSec % 60
+                            "Active countdown: %02d:%02d — TV will automatically turn off when done.".format(m, s)
+                        } else {
+                            "Automatically put your TV in Standby after a set time:"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(15, 30, 45, 60).forEach { mins ->
+                            FilledTonalButton(
+                                onClick = {
+                                    applySleepTimerMinutes(mins)
+                                    showSleepDialog = false
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("${mins}m", fontSize = 12.sp, maxLines = 1) }
+                        }
+                    }
+                    if (sleepRemainingSec > 0) {
+                        Button(
+                            onClick = {
+                                applySleepTimerMinutes(0)
+                                showSleepDialog = false
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Coral, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Cancel Sleep Timer") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSleepDialog = false }) { Text("Close") } },
+        )
+    }
+
     pendingPcConfirm?.let { (action, title) ->
         AlertDialog(
             onDismissRequest = { pendingPcConfirm = null },
@@ -1530,15 +1682,19 @@ private fun HeroStatusCard(
     tvHost: String?,
     isOn: Boolean?,
     appName: String?,
+    nowPlayingTitle: String?,
     volLevel: Int?,
     muted: Boolean?,
+    adbConnected: Boolean,
+    sleepRemainingSec: Int,
     pcOnline: Boolean,
     useDirect: Boolean,
     demoMode: Boolean,
     onDemoToggle: () -> Unit,
     onConnectClick: () -> Unit,
     onModeToggle: () -> Unit,
-    onOpenKeyboard: () -> Unit,
+    onSleepClick: () -> Unit,
+    onMirrorClick: () -> Unit,
     onServerClick: () -> Unit,
 ) {
     val isConnected = tvState == "connected"
@@ -1550,7 +1706,7 @@ private fun HeroStatusCard(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        // Compact NOX Header Row: [◉ NOX] ... [Demo] [Direct/PC] [Wifi]
+        // Compact Remok Header Row: [◉ Remok] ... [Demo] [Direct/PC] [Wifi]
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1573,6 +1729,21 @@ private fun HeroStatusCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (sleepRemainingSec > 0) {
+                    val m = sleepRemainingSec / 60
+                    val s = sleepRemainingSec % 60
+                    Text(
+                        text = "⏲ %02d:%02d".format(m, s),
+                        color = ExpressiveColors.TealTextOn,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(ExpressiveColors.Teal)
+                            .clickable { onSleepClick() }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
                 Text(
                     text = if (demoMode) "Demo: ON" else "Demo",
                     color = if (demoMode) ExpressiveColors.Orange else ExpressiveColors.Text,
@@ -1609,52 +1780,127 @@ private fun HeroStatusCard(
             }
         }
 
-        // Slim Device Connection Pill Card
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        // Pro Device Connection & Live Power Telemetry Card
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(13.dp))
-                .background(Color(0x12FFFFFF))
-                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x14FFFFFF))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
                 .clickable { onConnectClick() }
-                .padding(horizontal = 11.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(30.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Color(0xFF25332E)),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(Icons.Rounded.Tv, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(16.dp))
-            }
-            Column(modifier = Modifier.weight(1f)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF25332E)),
+                ) {
+                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(17.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        tvName,
+                        color = ExpressiveColors.Text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val statusText = when {
+                        demoMode && !isConnected -> "● Demo Preview Mode"
+                        isConnected || adbConnected -> "● Connected${if (!tvHost.isNullOrBlank()) " • $tvHost" else ""}"
+                        tvState == "searching" -> "● Searching Wi-Fi..."
+                        tvState == "pairing" -> "● Enter PIN shown on TV"
+                        tvState == "connecting" -> "● Connecting..."
+                        else -> "● Offline • Tap to connect"
+                    }
+                    val statusColor = when {
+                        isConnected || adbConnected -> ExpressiveColors.Cyan
+                        demoMode || tvState == "searching" || tvState == "connecting" || tvState == "pairing" -> ExpressiveColors.Orange
+                        else -> Color(0xFFFF6B6B)
+                    }
+                    Text(statusText, color = statusColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+
+                // Clear 3-State Live Power Pill
+                val (pwrLabel, pwrBg, pwrText) = when {
+                    demoMode && !isConnected -> Triple("● DEMO", ExpressiveColors.PowerBg, ExpressiveColors.Orange)
+                    isOn == true && (isConnected || adbConnected) -> Triple("● TV ON", Color(0xFF1A3A2C), ExpressiveColors.Teal)
+                    isOn == false && (isConnected || adbConnected) -> Triple("◐ STANDBY", Color(0xFF3A2D18), ExpressiveColors.Orange)
+                    isConnected || adbConnected -> Triple("● READY", Color(0xFF25332E), ExpressiveColors.Cyan)
+                    else -> Triple("○ OFFLINE", Color(0xFF382022), Color(0xFFFF6B6B))
+                }
                 Text(
-                    tvName,
-                    color = ExpressiveColors.Text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = pwrLabel,
+                    color = pwrText,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(pwrBg)
+                        .border(1.dp, pwrText.copy(alpha = 0.4f), CircleShape)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
-                val statusText = when {
-                    demoMode && !isConnected -> "● Demo Mode • Previewing UI"
-                    tvState == "connected" -> "● Connected${if (!tvHost.isNullOrBlank()) " • $tvHost" else ""}"
-                    tvState == "searching" -> "● Searching Wi-Fi..."
-                    tvState == "pairing" -> "● Enter PIN shown on TV"
-                    tvState == "connecting" -> "● Connecting..."
-                    else -> "● Disconnected • Tap to connect"
-                }
-                val statusColor = when {
-                    tvState == "connected" -> ExpressiveColors.Cyan
-                    demoMode || tvState == "searching" || tvState == "connecting" || tvState == "pairing" -> ExpressiveColors.Orange
-                    else -> Color(0xFFFF6B6B)
-                }
-                Text(statusText, color = statusColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
             }
-            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Switch TV", tint = ExpressiveColors.Muted)
+
+            // Live Context Telemetry Chips (only shown when connected or demo)
+            if (isConnected || adbConnected || demoMode) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    val activeTxt = nowPlayingTitle?.takeIf { it.isNotBlank() }
+                        ?: appName?.takeIf { it.isNotBlank() }
+                        ?: if (isOn == false) "Screen OFF" else "Home"
+                    Text(
+                        text = if (isOn == false) "🌙 $activeTxt" else "▶ $activeTxt",
+                        color = ExpressiveColors.Text,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clip(CircleShape)
+                            .background(Color(0xFF232B27))
+                            .clickable { onMirrorClick() }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                    if (volLevel != null || muted == true) {
+                        val vTxt = if (muted == true) "🔇 Muted" else "🔊 Vol $volLevel"
+                        Text(
+                            text = vTxt,
+                            color = if (muted == true) ExpressiveColors.Orange else ExpressiveColors.Cyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0xFF232B27))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                    if (adbConnected) {
+                        Text(
+                            text = "ADB",
+                            color = ExpressiveColors.Teal,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0xFF1F312A))
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1710,6 +1956,11 @@ private fun RemoteScreen(
     subTab: RemoteSubTab,
     onSubTabChange: (RemoteSubTab) -> Unit,
     tvState: String,
+    isTvOn: Boolean?,
+    volLevel: Int?,
+    muted: Boolean?,
+    adbConnected: Boolean,
+    sleepRemainingSec: Int,
     demoMode: Boolean,
     currentAppName: String?,
     nowPlayingTitle: String?,
@@ -1720,13 +1971,14 @@ private fun RemoteScreen(
     onOpenChatTab: () -> Unit,
     onOpenKeyboard: () -> Unit,
     onOpenMirror: () -> Unit,
-    onVoiceCommand: () -> Unit,
+    onBoostRam: () -> Unit,
+    onOpenSleepDialog: () -> Unit,
     onPickCastFile: () -> Unit,
     onKey: (String) -> Unit,
     onLaunch: (String) -> Unit,
     onOpenHdmi: () -> Unit,
 ) {
-    val isLiveOrDemo = (tvState == "connected") || demoMode
+    val isLiveOrDemo = (tvState == "connected") || adbConnected || demoMode
 
     Column(
         modifier = Modifier
@@ -1734,7 +1986,33 @@ private fun RemoteScreen(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // PANEL 1: EXACT NOX REMOTE CONTROL CARD (#191E1D -> #171C1B)
+        // SYMMETRICAL PRO QUICK DOCK: Live | Type | Boost | Sleep
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                Triple(Icons.Rounded.Visibility, "Live TV", onOpenMirror),
+                Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
+                Triple(Icons.Rounded.CleaningServices, "Boost TV", onBoostRam),
+                Triple(Icons.Rounded.Schedule, if (sleepRemainingSec > 0) "${sleepRemainingSec / 60}m" else "Sleep", onOpenSleepDialog),
+            ).forEach { (icon, lbl, act) ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ExpressiveColors.Panel2)
+                        .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
+                        .clickable { act() }
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                ) {
+                    Icon(icon, contentDescription = lbl, tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.height(3.dp))
+                    Text(lbl, color = ExpressiveColors.Text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+        }
+
+        // PANEL 1: REMOTE CONTROL CARD
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1750,23 +2028,20 @@ private fun RemoteScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Remote control", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                val readyColor = when {
-                    tvState == "connected" -> ExpressiveColors.Teal
-                    demoMode -> ExpressiveColors.Orange
-                    else -> Color(0xFFFF6B6B)
-                }
-                val readyText = when {
-                    tvState == "connected" -> "Ready"
-                    demoMode -> "Demo Mode"
-                    else -> "Disconnected"
+                val (readyText, readyColor) = when {
+                    demoMode && tvState != "connected" -> "Demo ON" to ExpressiveColors.Orange
+                    isTvOn == true && (tvState == "connected" || adbConnected) -> "TV ON" to ExpressiveColors.Teal
+                    isTvOn == false && (tvState == "connected" || adbConnected) -> "Standby (OFF)" to ExpressiveColors.Orange
+                    tvState == "connected" || adbConnected -> "Connected" to ExpressiveColors.Cyan
+                    else -> "Offline" to Color(0xFFFF6B6B)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(readyColor))
-                    Text(readyText, color = readyColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(readyColor))
+                    Text(readyText, color = readyColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
-            // Top Bar: [⊞ Input] [⚙ Setup] ... [⏻ Power]
+            // Top Bar: [⊞ Input] [⚙ Setup] ... [Smart Power Button]
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1776,16 +2051,47 @@ private fun RemoteScreen(
                     NoxTopPill(Icons.Rounded.Tv, "Input") { onOpenHdmi() }
                     NoxTopPill(Icons.Rounded.Settings, "Setup") { onKey("KEYCODE_SETTINGS") }
                 }
-                Box(
-                    contentAlignment = Alignment.Center,
+                val isStandby = (isTvOn == false) && (tvState == "connected" || adbConnected)
+                val isOffline = (tvState != "connected" && !adbConnected && !demoMode)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
-                        .size(width = 48.dp, height = 42.dp)
+                        .height(42.dp)
                         .clip(RoundedCornerShape(13.dp))
-                        .background(ExpressiveColors.PowerBg)
-                        .border(1.dp, ExpressiveColors.PowerStroke, RoundedCornerShape(13.dp))
-                        .clickable { onKey("KEYCODE_POWER") },
+                        .background(
+                            when {
+                                isStandby -> Color(0xFF1F382C)
+                                else -> ExpressiveColors.PowerBg
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            when {
+                                isStandby -> ExpressiveColors.Teal
+                                else -> ExpressiveColors.PowerStroke
+                            },
+                            RoundedCornerShape(13.dp),
+                        )
+                        .clickable { onKey("KEYCODE_POWER") }
+                        .padding(horizontal = 12.dp),
                 ) {
-                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "Power", tint = ExpressiveColors.Orange, modifier = Modifier.size(20.dp))
+                    Icon(
+                        Icons.Rounded.PowerSettingsNew,
+                        contentDescription = "Power",
+                        tint = if (isStandby) ExpressiveColors.Teal else ExpressiveColors.Orange,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = when {
+                            isStandby -> "Wake"
+                            isOffline -> "WOL"
+                            else -> "Off"
+                        },
+                        color = if (isStandby) ExpressiveColors.Teal else ExpressiveColors.Orange,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
 
@@ -1796,8 +2102,8 @@ private fun RemoteScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 NoxAxisColumn(
-                    label = "VOLUME",
-                    accent = ExpressiveColors.Teal,
+                    label = if (muted == true) "MUTED" else if (volLevel != null) "VOL $volLevel" else "VOLUME",
+                    accent = if (muted == true) ExpressiveColors.Orange else ExpressiveColors.Teal,
                     onUp = { onKey("KEYCODE_VOLUME_UP") },
                     onDown = { onKey("KEYCODE_VOLUME_DOWN") },
                 )
@@ -2085,20 +2391,22 @@ private fun RemoteScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val npTitle = nowPlayingTitle?.takeIf { it.isNotBlank() }
+                val tvStandby = (isTvOn == false) && (tvState == "connected" || adbConnected) && !demoMode
                 Text(
                     when {
+                        tvStandby -> "TV STANDBY · SCREEN OFF"
                         npTitle != null && !nowPlayingState.isNullOrBlank() -> "${nowPlayingState.uppercase()} · ${(currentAppName ?: "MEDIA").uppercase()}"
                         npTitle != null -> "NOW PLAYING · ${(currentAppName ?: "TV").uppercase()}"
                         !currentAppName.isNullOrBlank() -> "CURRENTLY OPEN · TV"
                         else -> "RECENTLY USED · STREAMING"
                     },
-                    color = Color(0xFFD2E7D5),
+                    color = if (tvStandby) ExpressiveColors.Orange else Color(0xFFD2E7D5),
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
                 )
                 Text(
-                    npTitle ?: currentAppName ?: "Make tonight a movie night.",
+                    if (tvStandby) "TV is in Standby Mode" else (npTitle ?: currentAppName ?: "Ready to watch & control."),
                     color = ExpressiveColors.Text,
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
@@ -2107,9 +2415,10 @@ private fun RemoteScreen(
                 )
                 Text(
                     when {
+                        tvStandby -> "Tap Wake TV below to turn the TV screen back ON."
                         npTitle != null && !currentAppName.isNullOrBlank() -> "Playing on $currentAppName"
                         !isLiveOrDemo -> "Connect to your Android TV or enable Demo Mode."
-                        else -> "Your installed TV apps & favorites are one tap away."
+                        else -> "Your live mirror, apps & controls are one tap away."
                     },
                     color = Color(0xFFC6D5C8),
                     fontSize = 11.sp,
@@ -2120,10 +2429,10 @@ private fun RemoteScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(9.dp))
                             .background(ExpressiveColors.Teal)
-                            .clickable { onOpenMirror() }
+                            .clickable { if (tvStandby) onKey("KEYCODE_POWER") else onOpenMirror() }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        Text("WATCH LIVE", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(if (tvStandby) "⏻ WAKE TV" else "WATCH LIVE", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                     Box(
                         modifier = Modifier
@@ -2214,11 +2523,11 @@ private fun RemoteScreen(
             }
             listOf(
                 Triple(Icons.Rounded.Visibility, "TV Mirror", onOpenMirror),
-                Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
+                Triple(Icons.Rounded.CleaningServices, "Boost RAM", onBoostRam),
                 Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
-                Triple(Icons.Rounded.Mic, "Voice AI", onVoiceCommand),
+                Triple(Icons.Rounded.Schedule, "Sleep Timer", onOpenSleepDialog),
                 Triple(Icons.Rounded.AutoAwesome, "Remok AI", onOpenChatTab),
-                Triple(Icons.AutoMirrored.Rounded.VolumeOff, "Mute TV") { onKey("KEYCODE_MUTE") },
+                Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
             ).chunked(3).forEach { rowTools ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     rowTools.forEach { (icon, label, action) ->
@@ -2595,6 +2904,8 @@ private fun RockerPill(
 @Composable
 private fun ChatScreen(
     messages: List<ChatBubble>,
+    geminiConfigured: Boolean,
+    onClearChat: () -> Unit,
     onSend: (String) -> Unit,
     onVoiceCommand: () -> Unit,
     onConfirmPcAction: (String) -> Unit,
@@ -2607,20 +2918,44 @@ private fun ChatScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Rounded.AutoAwesome, null, tint = ExpressiveColors.Teal, modifier = Modifier.size(16.dp))
+                Text(
+                    if (geminiConfigured) "Remok AI • Gemini Flash" else "Remok AI • Local Tenglish",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ExpressiveColors.Text,
+                )
+            }
+            TextButton(
+                onClick = onClearChat,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Icon(Icons.Rounded.Delete, null, tint = ExpressiveColors.Muted, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Clear", fontSize = 11.sp, color = ExpressiveColors.Muted)
+            }
+        }
+
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val chips = listOf(
-                "open youtube and play naatu naatu song in telugu",
-                "open crunchyroll and search solo leveling",
-                "list my installed tv apps",
-                "volume up 4 and mute",
-                "what's playing",
-                "clear background apps",
-                "turn off pc",
+                "TV ON or Standby?",
+                "What's playing?",
+                "Boost TV RAM",
+                "Open YouTube",
+                "Sleep TV in 30m",
+                "Night mode",
+                "Mute TV",
             )
             items(chips) { chip ->
                 AssistChip(
                     onClick = { onSend(chip) },
-                    label = { Text(chip, maxLines = 1) },
+                    label = { Text(chip, maxLines = 1, fontSize = 12.sp) },
                     shape = CircleShape,
                 )
             }
@@ -2749,7 +3084,10 @@ private fun TvDetailsSection(
     useDirect: Boolean,
     directState: DirectTvState,
     directAdbConnected: Boolean,
+    isTvOn: Boolean?,
     details: TvDetails?,
+    geminiKey: String,
+    onSaveGeminiKey: (String) -> Unit,
     onRefresh: () -> Unit,
     onToggleAdb: () -> Unit,
     onStopApp: (String) -> Unit,
@@ -2758,6 +3096,8 @@ private fun TvDetailsSection(
 ) {
     val adbReady = (details?.adbConnected == true) || (useDirect && directAdbConnected)
     val canTryAdb = pcOnline || !directState.host.isNullOrBlank() || true
+    var showGeminiEditor by remember { mutableStateOf(false) }
+    var geminiDraft by remember(geminiKey) { mutableStateOf(geminiKey) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -2780,9 +3120,23 @@ private fun TvDetailsSection(
         Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("Now Playing & Foreground", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("Live TV State & Foreground", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Refresh") }
                 }
+                val screenTxt = when (isTvOn) {
+                    true -> "TV Screen: ON (Awake)"
+                    false -> "TV Screen: Standby (OFF)"
+                    null -> "TV Screen: Unknown (Connect TV)"
+                }
+                Text(
+                    screenTxt,
+                    fontWeight = FontWeight.Bold,
+                    color = when (isTvOn) {
+                        true -> ExpressiveColors.Teal
+                        false -> ExpressiveColors.Orange
+                        null -> ExpressiveColors.Muted
+                    },
+                )
                 Text("App: ${details?.foregroundName ?: directState.currentApp ?: "—"}", fontWeight = FontWeight.SemiBold)
                 Text(
                     text = if (details?.nowPlayingTitle != null) {
@@ -2880,6 +3234,72 @@ private fun TvDetailsSection(
                                 Text("${item.appId} • ${item.count}x", fontSize = 11.sp)
                             }
                             TextButton(onClick = { onLaunch(item.appId) }) { Text("Open") }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!showGeminiEditor) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { showGeminiEditor = true }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, null, tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Remok AI • Gemini Brain (Optional)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                if (geminiKey.isBlank()) "Offline Tenglish mode active • Tap to add API key"
+                                else "Gemini Flash active (key hidden) • Tap to update",
+                                fontSize = 11.sp,
+                                color = ExpressiveColors.Muted,
+                            )
+                        }
+                    }
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(12.dp),
+                    ) {
+                        Text("Optional Gemini API Key (Hidden)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        OutlinedTextField(
+                            value = geminiDraft,
+                            onValueChange = { geminiDraft = it },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            placeholder = { Text("Paste AIza... key") },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = {
+                                    onSaveGeminiKey(geminiDraft)
+                                    showGeminiEditor = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Save") }
+                            FilledTonalButton(
+                                onClick = {
+                                    geminiDraft = ""
+                                    onSaveGeminiKey("")
+                                    showGeminiEditor = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Clear") }
+                            TextButton(onClick = { showGeminiEditor = false }) { Text("Hide") }
                         }
                     }
                 }
@@ -3328,6 +3748,7 @@ private fun TvMirrorDialog(
     demoMode: Boolean,
     tvName: String,
     tvHost: String?,
+    isTvOn: Boolean?,
     directAdb: DirectAdbClient,
     installedApps: List<InstalledTvApp>,
     remoteConnected: Boolean,
@@ -3771,6 +4192,27 @@ private fun TvMirrorDialog(
                             onSingleTapWhenLocked = {},
                             modifier = Modifier.fillMaxSize(),
                         )
+                        if (stats.buffering && isTvOn != false) {
+                            // Keep normal buffering indicator
+                        }
+                        if (isTvOn == false && !demoMode) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xD90A0E0D))
+                                    .border(1.dp, ExpressiveColors.Orange, RoundedCornerShape(16.dp))
+                                    .padding(14.dp),
+                            ) {
+                                Text("TV Screen is OFF (Standby)", color = ExpressiveColors.Orange, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Button(
+                                    onClick = { onKey("KEYCODE_POWER") },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) { Text("⏻ Turn ON TV", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                            }
+                        }
                         // Quick Touch, Audio & Fullscreen corner pills
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
