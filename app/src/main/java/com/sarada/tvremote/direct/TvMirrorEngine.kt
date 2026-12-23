@@ -34,17 +34,22 @@ enum class MirrorQuality(
     val width: Int,
     val height: Int,
     val bitrateBps: Int,
+    val fps: Int,
 ) {
-    AUTO("Auto", 1280, 720, 2_200_000),
-    HIGH("720p", 1280, 720, 2_400_000),
-    MEDIUM("480p", 854, 480, 1_000_000),
-    LOW("360p", 640, 360, 450_000),
+    AUTO("Auto", 1280, 720, 2_800_000, 30),
+    ULTRA("1080p", 1920, 1080, 4_200_000, 30),
+    HIGH("720p", 1280, 720, 2_600_000, 30),
+    MEDIUM("480p", 854, 480, 1_200_000, 30),
+    LOW("360p", 640, 360, 520_000, 24),
 }
 
 data class MirrorStreamStats(
     val activeTier: MirrorQuality = MirrorQuality.MEDIUM,
     val fps: Int = 0,
     val kbps: Int = 0,
+    val latencyMs: Int = 0,
+    val tvWidth: Int = 1920,
+    val tvHeight: Int = 1080,
     val modeLabel: String = "Connecting...",
     val audioState: String = "Starting audio...",
     val audioSupported: Boolean = true,
@@ -113,6 +118,66 @@ class TvMirrorEngine(
         } else {
             restartVideoSignal = true
         }
+    }
+
+    fun forceResync() {
+        restartVideoSignal = true
+        _stats.value = _stats.value.copy(buffering = true, modeLabel = "Syncing live frame...")
+    }
+
+    fun sendTapNormalized(normX: Float, normY: Float) {
+        val mux = session ?: return
+        val x = (normX.coerceIn(0f, 1f) * _stats.value.tvWidth).toInt()
+        val y = (normY.coerceIn(0f, 1f) * _stats.value.tvHeight).toInt()
+        scope?.launch {
+            runQuickShell(mux, "input tap $x $y")
+        }
+    }
+
+    fun sendSwipeNormalized(x1: Float, y1: Float, x2: Float, y2: Float) {
+        val mux = session ?: return
+        val sx1 = (x1.coerceIn(0f, 1f) * _stats.value.tvWidth).toInt()
+        val sy1 = (y1.coerceIn(0f, 1f) * _stats.value.tvHeight).toInt()
+        val sx2 = (x2.coerceIn(0f, 1f) * _stats.value.tvWidth).toInt()
+        val sy2 = (y2.coerceIn(0f, 1f) * _stats.value.tvHeight).toInt()
+        scope?.launch {
+            runQuickShell(mux, "input swipe $sx1 $sy1 $sx2 $sy2 180")
+        }
+    }
+
+    fun sendInputTextAdb(text: String) {
+        val mux = session ?: return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val escaped = clean
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("'", "\\'")
+            .replace(" ", "%s")
+            .replace("&", "\\&")
+            .replace("(", "\\(")
+            .replace(")", "\\)")
+            .replace(";", "\\;")
+            .replace("|", "\\|")
+            .replace("<", "\\<")
+            .replace(">", "\\>")
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        scope?.launch {
+            runQuickShell(mux, "input text \"$escaped\"")
+        }
+    }
+
+    private suspend fun runQuickShell(mux: DirectAdbClient.AdbMultiplexSession, shellCmd: String) {
+        if (mux.closed) return
+        try {
+            val s = mux.openStream("shell:$shellCmd")
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(800L) { s.incoming.receive() }
+            } finally {
+                s.close()
+            }
+        } catch (_: Exception) {}
     }
 
     fun setAudioMuted(muted: Boolean) {
@@ -215,7 +280,7 @@ class TvMirrorEngine(
             )
 
             val cmd = if (useAgent) {
-                "exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent video ${tier.width} ${tier.height} ${tier.bitrateBps} 24"
+                "exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent video ${tier.width} ${tier.height} ${tier.bitrateBps} ${tier.fps}"
             } else {
                 "exec:screenrecord --output-format=h264 --size ${tier.width}x${tier.height} --bit-rate ${tier.bitrateBps} --time-limit 180 -"
             }
@@ -241,8 +306,19 @@ class TvMirrorEngine(
                 var configuredH = tier.height
                 val startNano = System.nanoTime()
 
-                for (chunk in stream.incoming) {
+                for (firstChunk in stream.incoming) {
                     if (isPaused || restartVideoSignal || mux.closed) break
+
+                    // Drain immediately-queued chunks together so decoder always catches up to live edge
+                    val batchBuf = ByteArrayOutputStream(firstChunk.size * 2)
+                    batchBuf.write(firstChunk)
+                    var drainedChunks = 1
+                    while (drainedChunks < 16) {
+                        val extra = stream.incoming.tryReceive().getOrNull() ?: break
+                        batchBuf.write(extra)
+                        drainedChunks++
+                    }
+                    val chunk = batchBuf.toByteArray()
                     bytesInWindow += chunk.size
 
                     val payload: ByteArray
@@ -254,14 +330,23 @@ class TvMirrorEngine(
                             streamTextErr = txt.trim()
                             break
                         }
-                        if (hb.size < 12) continue
-                        if (hb[0] == 'R'.code.toByte() && hb[1] == 'M'.code.toByte()
+                        val isNewHdr = hb.size >= 4 && hb[0] == 'R'.code.toByte() && hb[1] == 'M'.code.toByte()
+                            && hb[2] == 'K'.code.toByte() && hb[3] == '2'.code.toByte()
+                        val isOldHdr = hb.size >= 4 && hb[0] == 'R'.code.toByte() && hb[1] == 'M'.code.toByte()
                             && hb[2] == 'K'.code.toByte() && hb[3] == 'V'.code.toByte()
-                        ) {
-                            configuredW = ByteBuffer.wrap(hb, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(320, 1920)
-                            configuredH = ByteBuffer.wrap(hb, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(180, 1080)
+                        if (hb.size < 12 || (isNewHdr && hb.size < 20)) continue
+                        if (isNewHdr || isOldHdr) {
+                            val bb = ByteBuffer.wrap(hb).order(ByteOrder.LITTLE_ENDIAN)
+                            configuredW = bb.getInt(4).coerceIn(320, 1920)
+                            configuredH = bb.getInt(8).coerceIn(180, 1080)
+                            val hdrLen = if (isNewHdr) {
+                                val sw = bb.getInt(12).coerceIn(320, 3840)
+                                val sh = bb.getInt(16).coerceIn(180, 2160)
+                                _stats.value = _stats.value.copy(tvWidth = sw, tvHeight = sh)
+                                20
+                            } else 12
                             agentHeaderParsed = true
-                            payload = if (hb.size > 12) hb.copyOfRange(12, hb.size) else ByteArray(0)
+                            payload = if (hb.size > hdrLen) hb.copyOfRange(hdrLen, hb.size) else ByteArray(0)
                         } else {
                             streamTextErr = txt.take(120)
                             break
@@ -277,36 +362,42 @@ class TvMirrorEngine(
                         payload = chunk
                     }
 
-                    if (payload.isEmpty()) continue
-                    val nals = parser.feed(payload)
-                    for (nal in nals) {
-                        if (nal.size < 5) continue
-                        receivedNalCount++
-                        val nalType = nal[4].toInt() and 0x1F
-                        when (nalType) {
-                            7 -> { // SPS
-                                sps = nal
-                                if (pps != null) {
-                                    ensureCodecConfigured(sps!!, pps!!, configuredW, configuredH)
+                    if (payload.isNotEmpty()) {
+                        val nals = parser.feed(payload)
+                        var queuedThisBatch = false
+                        for (nal in nals) {
+                            if (nal.size < 5) continue
+                            receivedNalCount++
+                            val nalType = nal[4].toInt() and 0x1F
+                            when (nalType) {
+                                7 -> {
+                                    sps = nal
+                                    if (pps != null) ensureCodecConfigured(sps!!, pps!!, configuredW, configuredH)
+                                }
+                                8 -> {
+                                    pps = nal
+                                    if (sps != null) ensureCodecConfigured(sps!!, pps!!, configuredW, pps!!.let { configuredH })
+                                }
+                                else -> {
+                                    val dec = codec
+                                    if (dec != null) {
+                                        val ptsUs = (System.nanoTime() - startNano) / 1000L
+                                        if (feedInputNal(dec, nal, ptsUs)) queuedThisBatch = true
+                                    }
                                 }
                             }
-                            8 -> { // PPS
-                                pps = nal
-                                if (sps != null) {
-                                    ensureCodecConfigured(sps!!, pps!!, configuredW, configuredH)
-                                }
-                            }
-                            else -> {
-                                val dec = codec
-                                if (dec != null) {
-                                    val ptsUs = (System.nanoTime() - startNano) / 1000L
-                                    val decoded = feedAndRenderNal(dec, nal, ptsUs)
-                                    if (decoded > 0) {
-                                        framesInWindow += decoded
-                                        lastFrameMs = System.currentTimeMillis()
-                                        if (_stats.value.buffering) {
-                                            _stats.value = _stats.value.copy(buffering = false, error = null)
-                                        }
+                        }
+                        if (queuedThisBatch) {
+                            val dec = codec
+                            if (dec != null) {
+                                val rendered = drainOutputRenderLatest(dec)
+                                if (rendered > 0) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val gap = (nowMs - lastFrameMs).toInt().coerceIn(8, 2500)
+                                    framesInWindow += rendered
+                                    lastFrameMs = nowMs
+                                    if (_stats.value.buffering) {
+                                        _stats.value = _stats.value.copy(buffering = false, error = null, latencyMs = gap)
                                     }
                                 }
                             }
@@ -314,24 +405,27 @@ class TvMirrorEngine(
                     }
 
                     val now = System.currentTimeMillis()
-                    if (now - windowStartMs >= 2200L) {
-                        val elapsedSec = ((now - windowStartMs) / 1000.0).coerceAtLeast(0.5)
+                    if (now - windowStartMs >= 1300L) {
+                        val elapsedSec = ((now - windowStartMs) / 1000.0).coerceAtLeast(0.4)
                         val curKbps = ((bytesInWindow * 8.0) / 1000.0 / elapsedSec).toInt()
                         val curFps = (framesInWindow / elapsedSec).toInt()
+                        val frameIntervalMs = if (curFps > 0) (1000 / curFps).coerceIn(16, 1500) else (now - lastFrameMs).toInt()
                         _stats.value = _stats.value.copy(
                             activeTier = tier,
                             fps = curFps,
                             kbps = curKbps,
+                            latencyMs = frameIntervalMs,
                             modeLabel = "H.264 ${tier.label}",
                         )
 
-                        // Adaptive Bitrate Engine in AUTO mode
-                        if (userQuality == MirrorQuality.AUTO && receivedNalCount > 5) {
+                        // Fast Adaptive Bitrate Engine in AUTO mode
+                        if (userQuality == MirrorQuality.AUTO && receivedNalCount > 4) {
                             val stallMs = now - lastFrameMs
-                            val lowRate = curKbps < (tier.bitrateBps / 1000.0) * 0.35 && curFps < 8
-                            if (stallMs > 1400L || lowRate) {
+                            val lowRate = curKbps < (tier.bitrateBps / 1000.0) * 0.35 && curFps < 10
+                            if (stallMs > 1100L || lowRate || drainedChunks >= 14) {
                                 stableHealthyWindows = 0
                                 val nextDown = when (tier) {
+                                    MirrorQuality.ULTRA -> MirrorQuality.HIGH
                                     MirrorQuality.HIGH -> MirrorQuality.MEDIUM
                                     MirrorQuality.MEDIUM -> MirrorQuality.LOW
                                     else -> null
@@ -341,13 +435,14 @@ class TvMirrorEngine(
                                     restartVideoSignal = true
                                     break
                                 }
-                            } else if (curFps >= 14) {
+                            } else if (curFps >= 18) {
                                 stableHealthyWindows++
-                                if (stableHealthyWindows >= 6) {
+                                if (stableHealthyWindows >= 3) {
                                     stableHealthyWindows = 0
                                     val nextUp = when (tier) {
                                         MirrorQuality.LOW -> MirrorQuality.MEDIUM
-                                        MirrorQuality.MEDIUM -> if (!currentHost.startsWith("100.")) MirrorQuality.HIGH else null
+                                        MirrorQuality.MEDIUM -> MirrorQuality.HIGH
+                                        MirrorQuality.HIGH -> if (!currentHost.startsWith("100.") && curFps >= 24) MirrorQuality.ULTRA else null
                                         else -> null
                                     }
                                     if (nextUp != null) {
@@ -463,11 +558,16 @@ class TvMirrorEngine(
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
             fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
             fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (Build.VERSION.SDK_INT >= 23) {
+                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             dec.configure(fmt, surf, null, 0)
+            dec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
             dec.start()
             codec = dec
         } catch (e: Exception) {
@@ -476,9 +576,8 @@ class TvMirrorEngine(
         }
     }
 
-    private fun feedAndRenderNal(dec: MediaCodec, nal: ByteArray, ptsUs: Long): Int {
-        var rendered = 0
-        try {
+    private fun feedInputNal(dec: MediaCodec, nal: ByteArray, ptsUs: Long): Boolean {
+        return try {
             val inIdx = dec.dequeueInputBuffer(8000L)
             if (inIdx >= 0) {
                 val buf = dec.getInputBuffer(inIdx)
@@ -487,8 +586,19 @@ class TvMirrorEngine(
                     buf.put(nal)
                     val flags = if ((nal[4].toInt() and 0x1F) == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     dec.queueInputBuffer(inIdx, 0, nal.size, ptsUs, flags)
+                    return true
                 }
             }
+            false
+        } catch (_: Exception) {
+            releaseCodec()
+            false
+        }
+    }
+
+    private fun drainOutputRenderLatest(dec: MediaCodec): Int {
+        var rendered = 0
+        try {
             val info = MediaCodec.BufferInfo()
             val readyIds = ArrayList<Int>()
             while (true) {

@@ -1274,7 +1274,23 @@ private fun TvRemoteApp(
             tvName = effectiveTvName,
             tvHost = targetMirrorHost,
             directAdb = directAdb,
+            installedApps = installedApps,
+            remoteConnected = (effectiveTvState == "connected") || (!useDirect && pcOnline),
             onKey = { code -> runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
+            onSendText = { txt -> runTvAction({ api.sendText(txt) }, { directTv.sendText(txt) }) },
+            onLaunchApp = { tgt ->
+                recordLocalHistory(context, tgt)
+                runTvAction(
+                    { api.launchApp(tgt) },
+                    {
+                        if ("://" !in tgt && directAdb.state.value.connected) {
+                            if (!directAdb.launchPackage(tgt)) directTv.launchApp(tgt)
+                        } else {
+                            directTv.launchApp(tgt)
+                        }
+                    },
+                )
+            },
             onDismiss = { showMirrorDialog = false },
         )
     }
@@ -3294,10 +3310,15 @@ private fun TvMirrorDialog(
     tvName: String,
     tvHost: String?,
     directAdb: DirectAdbClient,
+    installedApps: List<InstalledTvApp>,
+    remoteConnected: Boolean,
     onKey: (String) -> Unit,
+    onSendText: (String) -> Unit,
+    onLaunchApp: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val activity = context as? Activity
     val view = LocalView.current
 
@@ -3310,6 +3331,39 @@ private fun TvMirrorDialog(
     var isMuted by remember { mutableStateOf(false) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
     var showFsOverlay by remember { mutableStateOf(true) }
+    var touchControlEnabled by rememberSaveable { mutableStateOf(true) }
+    var showTypeBar by rememberSaveable { mutableStateOf(false) }
+    var showAppsBar by rememberSaveable { mutableStateOf(false) }
+    var liveText by rememberSaveable { mutableStateOf("") }
+
+    val sendLiveText: (String, Boolean) -> Unit = { txt, pressEnter ->
+        val clean = txt.trim()
+        if (clean.isNotEmpty()) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (remoteConnected && !demoMode) {
+                onSendText(clean)
+            } else if (!demoMode) {
+                engine.sendInputTextAdb(clean)
+            }
+            if (pressEnter) {
+                onKey("KEYCODE_ENTER")
+            }
+        }
+    }
+
+    val quickApps = remember(installedApps) {
+        if (installedApps.isNotEmpty()) {
+            installedApps.take(14).map { it.name to it.packageName }
+        } else {
+            listOf(
+                "YouTube" to "com.google.android.youtube.tv",
+                "Netflix" to "com.netflix.ninja",
+                "Prime Video" to "com.amazon.amazonvideo.livingroom",
+                "Hotstar" to "in.startv.hotstar",
+                "Settings" to "com.android.tv.settings",
+            )
+        }
+    }
 
     // Ensure clean start & teardown of dedicated ADB H.264 + Audio streams
     DisposableEffect(tvHost, demoMode) {
@@ -3347,9 +3401,9 @@ private fun TvMirrorDialog(
         }
     }
 
-    LaunchedEffect(isFullscreen, showFsOverlay) {
-        if (isFullscreen && showFsOverlay) {
-            delay(4000)
+    LaunchedEffect(isFullscreen, showFsOverlay, showTypeBar, showAppsBar) {
+        if (isFullscreen && showFsOverlay && !showTypeBar && !showAppsBar) {
+            delay(4500)
             showFsOverlay = false
         }
     }
@@ -3424,55 +3478,166 @@ private fun TvMirrorDialog(
                         stats = stats,
                         fallbackBmp = fallbackBmp,
                         engine = engine,
+                        touchControlEnabled = touchControlEnabled,
+                        onTouchTap = { nx, ny ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (!demoMode) engine.sendTapNormalized(nx, ny)
+                        },
+                        onTouchSwipe = { x1, y1, x2, y2 ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (!demoMode) engine.sendSwipeNormalized(x1, y1, x2, y2)
+                        },
+                        onSingleTapWhenLocked = { showFsOverlay = !showFsOverlay },
                         modifier = videoMod,
                     )
+                }
+
+                // Persistent subtle HUD pill when Touch Mode is active & overlay is hidden
+                if (!showFsOverlay) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(12.dp),
+                    ) {
+                        Surface(
+                            color = Color(0x99070B10),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable { showFsOverlay = true },
+                        ) {
+                            Text(
+                                "⚙ Controls",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                 }
 
                 AnimatedVisibility(
                     visible = showFsOverlay,
                     modifier = Modifier.align(Alignment.TopCenter),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xB3070B10))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .background(Color(0xCC070B10))
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(tvName, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color.White)
-                            Text(
-                                "${stats.modeLabel} • ${stats.fps} fps • ${stats.kbps} kbps • ${stats.audioState}",
-                                fontSize = 11.sp,
-                                color = ExpressiveColors.Teal,
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(tvName, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White, maxLines = 1)
+                                Text(
+                                    "${stats.modeLabel} • ${stats.fps}fps • ${stats.kbps}kbps • ${stats.latencyMs}ms",
+                                    fontSize = 10.sp,
+                                    color = ExpressiveColors.Teal,
+                                    maxLines = 1,
+                                )
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(end = 4.dp),
+                            ) {
+                                items(MirrorQuality.entries) { q ->
+                                    FilterChip(
+                                        selected = qualityPref == q,
+                                        onClick = {
+                                            qualityPref = q
+                                            engine.setQualityPreference(q)
+                                        },
+                                        label = { Text(q.label, fontSize = 10.sp) },
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { engine.forceResync() }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.Refresh, "Resync Live", tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(onClick = {
+                                showTypeBar = !showTypeBar
+                                if (showTypeBar) showAppsBar = false
+                            }, modifier = Modifier.size(34.dp)) {
+                                Icon(
+                                    Icons.Rounded.Keyboard,
+                                    "Type on TV",
+                                    tint = if (showTypeBar) ExpressiveColors.Teal else Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(onClick = {
+                                showAppsBar = !showAppsBar
+                                if (showAppsBar) showTypeBar = false
+                            }, modifier = Modifier.size(34.dp)) {
+                                Icon(
+                                    Icons.Rounded.Apps,
+                                    "TV Apps",
+                                    tint = if (showAppsBar) ExpressiveColors.Teal else Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(onClick = { touchControlEnabled = !touchControlEnabled }, modifier = Modifier.size(34.dp)) {
+                                Icon(
+                                    Icons.Rounded.TouchApp,
+                                    "Touch Control",
+                                    tint = if (touchControlEnabled) ExpressiveColors.Teal else ExpressiveColors.Muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(onClick = {
+                                isMuted = !isMuted
+                                engine.setAudioMuted(isMuted)
+                            }, modifier = Modifier.size(34.dp)) {
+                                Icon(
+                                    if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                    "Audio",
+                                    tint = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(onClick = { isFullscreen = false }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.FullscreenExit, "Exit Fullscreen", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(onClick = closeSafely, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.Close, "Close", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
                         }
-                        MirrorQuality.entries.forEach { q ->
-                            FilterChip(
-                                selected = qualityPref == q,
-                                onClick = {
-                                    qualityPref = q
-                                    engine.setQualityPreference(q)
+
+                        if (showTypeBar) {
+                            LiveMirrorTypingBar(
+                                value = liveText,
+                                onValueChange = { liveText = it },
+                                onSend = { enter ->
+                                    val t = liveText
+                                    liveText = ""
+                                    sendLiveText(t, enter)
                                 },
-                                label = { Text(q.label, fontSize = 10.sp) },
-                                modifier = Modifier.padding(horizontal = 2.dp),
+                                onKey = onKey,
                             )
                         }
-                        IconButton(onClick = {
-                            isMuted = !isMuted
-                            engine.setAudioMuted(isMuted)
-                        }) {
-                            Icon(
-                                if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                "Audio",
-                                tint = if (isMuted) ExpressiveColors.Orange else ExpressiveColors.Teal,
-                            )
-                        }
-                        IconButton(onClick = { isFullscreen = false }) {
-                            Icon(Icons.Rounded.FullscreenExit, "Exit Fullscreen", tint = Color.White)
-                        }
-                        IconButton(onClick = closeSafely) {
-                            Icon(Icons.Rounded.Close, "Close", tint = Color.White)
+
+                        if (showAppsBar) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                items(quickApps) { (name, pkg) ->
+                                    FilledTonalButton(
+                                        onClick = {
+                                            onLaunchApp(pkg)
+                                            showAppsBar = false
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text(name, fontSize = 11.sp, maxLines = 1)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3482,11 +3647,11 @@ private fun TvMirrorDialog(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xB3070B10))
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .background(Color(0xCC070B10))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         listOf(
                             "Back" to "KEYCODE_BACK",
@@ -3495,17 +3660,23 @@ private fun TvMirrorDialog(
                             "OK" to "KEYCODE_DPAD_CENTER",
                             "▼" to "KEYCODE_DPAD_DOWN",
                             "▶" to "KEYCODE_DPAD_RIGHT",
+                            "⏪" to "KEYCODE_MEDIA_REWIND",
                             "⏯" to "KEYCODE_MEDIA_PLAY_PAUSE",
+                            "⏩" to "KEYCODE_MEDIA_FAST_FORWARD",
                             "Home" to "KEYCODE_HOME",
                             "Vol-" to "KEYCODE_VOLUME_DOWN",
                             "Vol+" to "KEYCODE_VOLUME_UP",
+                            "⏻" to "KEYCODE_POWER",
                         ).forEach { (lbl, code) ->
                             FilledTonalButton(
-                                onClick = { onKey(code) },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onKey(code)
+                                },
+                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.weight(1f),
-                            ) { Text(lbl, fontSize = 11.sp, maxLines = 1) }
+                            ) { Text(lbl, fontSize = 10.sp, maxLines = 1) }
                         }
                     }
                 }
@@ -3517,28 +3688,36 @@ private fun TvMirrorDialog(
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
+                    .padding(horizontal = 10.dp)
                     .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(24.dp)),
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .padding(14.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Rounded.Visibility, null, tint = ExpressiveColors.Teal)
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Live TV Mirror", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             Text(
-                                if (demoMode) "Demo Preview • Connect TV ADB for H.264 + Audio"
-                                else "$tvName • ${stats.modeLabel} • ${stats.fps}fps • ${stats.kbps} kbps",
+                                if (demoMode) "Demo Preview • Connect TV ADB for H.264"
+                                else "$tvName • ${stats.modeLabel} • ${stats.fps}fps • ${stats.kbps}kbps • ${stats.latencyMs}ms",
                                 fontSize = 11.sp,
                                 color = ExpressiveColors.Muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        IconButton(onClick = { isFullscreen = true }) {
+                        IconButton(onClick = { engine.forceResync() }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Refresh, "Resync", tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(onClick = { isFullscreen = true }, modifier = Modifier.size(34.dp)) {
                             Icon(Icons.Rounded.Fullscreen, "Full Screen", tint = ExpressiveColors.Teal)
                         }
-                        IconButton(onClick = closeSafely) {
+                        IconButton(onClick = closeSafely, modifier = Modifier.size(34.dp)) {
                             Icon(Icons.Rounded.Close, "Close")
                         }
                     }
@@ -3557,17 +3736,39 @@ private fun TvMirrorDialog(
                             stats = stats,
                             fallbackBmp = fallbackBmp,
                             engine = engine,
+                            touchControlEnabled = touchControlEnabled,
+                            onTouchTap = { nx, ny ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (!demoMode) engine.sendTapNormalized(nx, ny)
+                            },
+                            onTouchSwipe = { x1, y1, x2, y2 ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (!demoMode) engine.sendSwipeNormalized(x1, y1, x2, y2)
+                            },
+                            onSingleTapWhenLocked = {},
                             modifier = Modifier.fillMaxSize(),
                         )
-                        // Quick Audio & Fullscreen corner pills
+                        // Quick Touch, Audio & Fullscreen corner pills
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(8.dp),
+                                .padding(7.dp),
                         ) {
                             Surface(
-                                color = Color(0xAA0A0E0D),
+                                color = Color(0xBB0A0E0D),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.clickable { touchControlEnabled = !touchControlEnabled },
+                            ) {
+                                Text(
+                                    if (touchControlEnabled) "🖱 Tap ON" else "🖱 Tap OFF",
+                                    fontSize = 10.sp,
+                                    color = if (touchControlEnabled) ExpressiveColors.Teal else ExpressiveColors.Muted,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                            }
+                            Surface(
+                                color = Color(0xBB0A0E0D),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.clickable {
                                     isMuted = !isMuted
@@ -3580,11 +3781,11 @@ private fun TvMirrorDialog(
                                     else "🔊 ${stats.audioState}",
                                     fontSize = 10.sp,
                                     color = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                 )
                             }
                             Surface(
-                                color = Color(0xAA0A0E0D),
+                                color = Color(0xBB0A0E0D),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.clickable { isFullscreen = true },
                             ) {
@@ -3599,13 +3800,13 @@ private fun TvMirrorDialog(
                         }
                     }
 
-                    // Adaptive Quality Selector Row
-                    Row(
+                    // Adaptive Quality Selector Row (Auto / 1080p / 720p / 480p / 360p)
+                    LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        MirrorQuality.entries.forEach { q ->
+                        items(MirrorQuality.entries) { q ->
                             val selected = qualityPref == q
                             FilterChip(
                                 selected = selected,
@@ -3614,7 +3815,6 @@ private fun TvMirrorDialog(
                                     engine.setQualityPreference(q)
                                 },
                                 label = { Text(q.label, fontSize = 11.sp, maxLines = 1) },
-                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -3623,13 +3823,42 @@ private fun TvMirrorDialog(
                         Text(stats.error!!, color = ExpressiveColors.Orange, fontSize = 11.sp)
                     } else if (!stats.audioSupported && !demoMode) {
                         Text(
-                            "Note: Sony/Android TV OS blocks internal ADB audio capture — pair Bluetooth audio to TV or listen from TV.",
+                            "Tip: Tap directly on the TV video above to click/swipe items, or enable ⌨️ Type below.",
                             color = ExpressiveColors.Muted,
                             fontSize = 11.sp,
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    // Quick Action Toggles: Type, Apps, Pause, TV Mute, Power
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(
+                            onClick = {
+                                showTypeBar = !showTypeBar
+                                if (showTypeBar) showAppsBar = false
+                            },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (showTypeBar) ExpressiveColors.Teal else ExpressiveColors.Panel2,
+                                contentColor = if (showTypeBar) ExpressiveColors.TealTextOn else ExpressiveColors.Text,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("⌨️ Type", fontSize = 11.sp, maxLines = 1) }
+
+                        FilledTonalButton(
+                            onClick = {
+                                showAppsBar = !showAppsBar
+                                if (showAppsBar) showTypeBar = false
+                            },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (showAppsBar) ExpressiveColors.Teal else ExpressiveColors.Panel2,
+                                contentColor = if (showAppsBar) ExpressiveColors.TealTextOn else ExpressiveColors.Text,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("📱 Apps", fontSize = 11.sp, maxLines = 1) }
+
                         Button(
                             onClick = {
                                 isPaused = !isPaused
@@ -3639,32 +3868,79 @@ private fun TvMirrorDialog(
                                 containerColor = if (!isPaused) ExpressiveColors.Coral else ExpressiveColors.Teal,
                                 contentColor = if (!isPaused) Color.White else ExpressiveColors.TealTextOn,
                             ),
-                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(if (!isPaused) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (!isPaused) "Pause" else "Resume", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
+                        ) { Text(if (!isPaused) "⏸ Pause" else "▶ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+
                         FilledTonalButton(
-                            onClick = {
-                                isMuted = !isMuted
-                                engine.setAudioMuted(isMuted)
-                            },
-                            shape = RoundedCornerShape(14.dp),
+                            onClick = { onKey("KEYCODE_VOLUME_MUTE") },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
+                        ) { Text("🔇 TV", fontSize = 11.sp, maxLines = 1) }
+
+                        FilledTonalButton(
+                            onClick = { onKey("KEYCODE_POWER") },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(0.75f),
+                        ) { Text("⏻", fontSize = 11.sp, maxLines = 1) }
+                    }
+
+                    if (showTypeBar) {
+                        LiveMirrorTypingBar(
+                            value = liveText,
+                            onValueChange = { liveText = it },
+                            onSend = { enter ->
+                                val t = liveText
+                                liveText = ""
+                                sendLiveText(t, enter)
+                            },
+                            onKey = onKey,
+                        )
+                    }
+
+                    if (showAppsBar) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (isMuted) "Unmute Audio" else "Mute Audio", fontSize = 12.sp)
+                            items(quickApps) { (name, pkg) ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        onLaunchApp(pkg)
+                                        showAppsBar = false
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text(name, fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
                         }
                     }
 
-                    // Compact Remote Controls below TV preview
+                    // Media + Volume + HDMI Row
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(
+                            "⏪" to "KEYCODE_MEDIA_REWIND",
+                            "⏯" to "KEYCODE_MEDIA_PLAY_PAUSE",
+                            "⏩" to "KEYCODE_MEDIA_FAST_FORWARD",
+                            "Vol-" to "KEYCODE_VOLUME_DOWN",
+                            "Vol+" to "KEYCODE_VOLUME_UP",
+                            "HDMI" to "KEYCODE_TV_INPUT",
+                        ).forEach { (lbl, code) ->
+                            FilledTonalButton(
+                                onClick = { onKey(code) },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text(lbl, fontSize = 11.sp, maxLines = 1) }
+                        }
+                    }
+
+                    // Navigation D-Pad + Back/Home/Ch+/Ch-
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                         listOf(
                             "Back" to "KEYCODE_BACK",
@@ -3685,9 +3961,9 @@ private fun TvMirrorDialog(
                         listOf(
                             "▲" to "KEYCODE_DPAD_UP",
                             "▼" to "KEYCODE_DPAD_DOWN",
-                            "⏯" to "KEYCODE_MEDIA_PLAY_PAUSE",
-                            "Vol-" to "KEYCODE_VOLUME_DOWN",
-                            "Vol+" to "KEYCODE_VOLUME_UP",
+                            "Menu" to "KEYCODE_MENU",
+                            "Ch-" to "KEYCODE_CHANNEL_DOWN",
+                            "Ch+" to "KEYCODE_CHANNEL_UP",
                         ).forEach { (lbl, code) ->
                             FilledTonalButton(
                                 onClick = { onKey(code) },
@@ -3704,14 +3980,138 @@ private fun TvMirrorDialog(
 }
 
 @Composable
+private fun LiveMirrorTypingBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSend: (pressEnter: Boolean) -> Unit,
+    onKey: (String) -> Unit,
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ExpressiveColors.Panel2)
+            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
+            .padding(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = { Text("Type text / search on TV...", fontSize = 12.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { if (value.isNotBlank()) onSend(true) }),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = { if (value.isNotBlank()) onSend(false) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ExpressiveColors.Teal,
+                    contentColor = ExpressiveColors.TealTextOn,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Send, "Send", modifier = Modifier.size(16.dp))
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                "⌫ Del" to "KEYCODE_DEL",
+                "Space" to "KEYCODE_SPACE",
+                "🔍 Search" to "KEYCODE_SEARCH",
+                "↵ Enter" to "KEYCODE_ENTER",
+            ).forEach { (lbl, code) ->
+                FilledTonalButton(
+                    onClick = { onKey(code) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) { Text(lbl, fontSize = 10.sp, maxLines = 1) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MirrorVideoViewport(
     demoMode: Boolean,
     stats: MirrorStreamStats,
     fallbackBmp: ImageBitmap?,
     engine: TvMirrorEngine,
+    touchControlEnabled: Boolean,
+    onTouchTap: (Float, Float) -> Unit,
+    onTouchSwipe: (Float, Float, Float, Float) -> Unit,
+    onSingleTapWhenLocked: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(contentAlignment = Alignment.Center, modifier = modifier) {
+    var tapMarkerNorm by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    LaunchedEffect(tapMarkerNorm) {
+        if (tapMarkerNorm != null) {
+            delay(380)
+            tapMarkerNorm = null
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .pointerInput(touchControlEnabled) {
+                detectTapGestures(
+                    onTap = { pos ->
+                        if (touchControlEnabled && size.width > 0 && size.height > 0) {
+                            val nx = (pos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            val ny = (pos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                            tapMarkerNorm = nx to ny
+                            onTouchTap(nx, ny)
+                        } else {
+                            onSingleTapWhenLocked()
+                        }
+                    },
+                )
+            }
+            .pointerInput(touchControlEnabled) {
+                if (!touchControlEnabled) return@pointerInput
+                var dragStartX = 0f
+                var dragStartY = 0f
+                var dragEndX = 0f
+                var dragEndY = 0f
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        dragStartX = offset.x
+                        dragStartY = offset.y
+                        dragEndX = offset.x
+                        dragEndY = offset.y
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        dragEndX += dragAmount.x
+                        dragEndY += dragAmount.y
+                    },
+                    onDragEnd = {
+                        if (size.width > 0 && size.height > 0) {
+                            val dx = dragEndX - dragStartX
+                            val dy = dragEndY - dragStartY
+                            if (abs(dx) > 22f || abs(dy) > 22f) {
+                                onTouchSwipe(
+                                    (dragStartX / size.width).coerceIn(0f, 1f),
+                                    (dragStartY / size.height).coerceIn(0f, 1f),
+                                    (dragEndX / size.width).coerceIn(0f, 1f),
+                                    (dragEndY / size.height).coerceIn(0f, 1f),
+                                )
+                            }
+                        }
+                    },
+                )
+            },
+    ) {
         if (demoMode) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -3760,6 +4160,22 @@ private fun MirrorVideoViewport(
                     CircularProgressIndicator(color = ExpressiveColors.Teal, modifier = Modifier.size(28.dp))
                     Text(stats.modeLabel, fontSize = 12.sp, color = Color.White)
                 }
+            }
+        }
+
+        tapMarkerNorm?.let { (nx, ny) ->
+            androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                val pt = androidx.compose.ui.geometry.Offset(nx * size.width, ny * size.height)
+                drawCircle(
+                    color = ExpressiveColors.Teal.copy(alpha = 0.38f),
+                    radius = 22.dp.toPx(),
+                    center = pt,
+                )
+                drawCircle(
+                    color = ExpressiveColors.Teal,
+                    radius = 8.dp.toPx(),
+                    center = pt,
+                )
             }
         }
     }

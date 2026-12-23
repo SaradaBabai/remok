@@ -567,8 +567,12 @@ class DirectAdbClient(context: Context) {
             val cleanHost = host.trim()
             if (cleanHost.isEmpty()) throw Exception("No TV IP provided")
             val sock = Socket()
-            sock.connect(InetSocketAddress(cleanHost, port), 5000)
             sock.tcpNoDelay = true
+            try {
+                sock.trafficClass = 0x10
+                sock.receiveBufferSize = 256 * 1024
+            } catch (_: Exception) {}
+            sock.connect(InetSocketAddress(cleanHost, port), 5000)
             sock.soTimeout = 15000
             val inp = sock.getInputStream()
             val out = sock.getOutputStream()

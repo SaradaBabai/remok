@@ -46,9 +46,10 @@ public class TvMediaAgent {
             int w = args.length > 1 ? parseInt(args[1], 854) : 854;
             int h = args.length > 2 ? parseInt(args[2], 480) : 480;
             int br = args.length > 3 ? parseInt(args[3], 1000000) : 1000000;
-            int fps = args.length > 4 ? parseInt(args[4], 24) : 24;
+            int fps = args.length > 4 ? parseInt(args[4], 30) : 30;
             runVideo(w, h, br, fps);
         }
+        System.exit(0);
     }
 
     private static int parseInt(String s, int def) {
@@ -134,9 +135,14 @@ public class TvMediaAgent {
                     mf.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
                     mf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
                     mf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100000L);
+                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33000L);
+                    mf.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    mf.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(fps * 2, 60));
                     if (Build.VERSION.SDK_INT >= 29) {
                         mf.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                    }
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try { mf.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
                     }
                     candidate.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = candidate.createInputSurface();
@@ -167,19 +173,21 @@ public class TvMediaAgent {
                 sc.getMethod("closeTransaction").invoke(null);
             }
 
-            // Header: RMKV + width + height
+            // Header: RMK2 + outW + outH + srcW + srcH (20 bytes)
             OutputStream out = System.out;
-            ByteBuffer hdr = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
-            hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put((byte) 'V');
+            ByteBuffer hdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+            hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put((byte) '2');
             hdr.putInt(outW);
             hdr.putInt(outH);
+            hdr.putInt(srcW);
+            hdr.putInt(srcH);
             out.write(hdr.array());
             out.flush();
 
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
             byte[] xfer = new byte[262144];
             while (true) {
-                int idx = codec.dequeueOutputBuffer(bi, 100000L);
+                int idx = codec.dequeueOutputBuffer(bi, 16000L);
                 if (idx >= 0) {
                     ByteBuffer buf = codec.getOutputBuffer(idx);
                     if (buf != null && bi.size > 0) {
