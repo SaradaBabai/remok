@@ -1,0 +1,334 @@
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.view.Display;
+import android.view.Surface;
+
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Lightweight ADB shell media agent (`remok-agent.dex`) for Android TVs:
+ * - Mode "video <width> <height> <bitrate> <fps>":
+ *   Mirrors TV display via SurfaceControl virtual display + H.264 MediaCodec encoder
+ *   (tries hardware AVC first, then cleanly falls back to c2.android.avc.encoder / OMX.google.h264.encoder
+ *   so TVs like Sony BRAVIA where `/system/bin/screenrecord` crashes still stream smooth 15-30 FPS H.264!).
+ * - Mode "audio [micFallback:0|1]":
+ *   Tries REMOTE_SUBMIX (internal system playback audio on supported TVs), and optionally TV built-in mic
+ *   if internal loopback is locked by TV OS.
+ */
+public class TvMediaAgent {
+    public static void main(String[] args) {
+        try {
+            Looper.prepareMainLooper();
+        } catch (Throwable ignored) {}
+
+        String mode = (args != null && args.length > 0) ? args[0] : "video";
+        if ("audio".equalsIgnoreCase(mode)) {
+            boolean allowMicFallback = args.length > 1 && "1".equals(args[1]);
+            runAudio(allowMicFallback);
+        } else {
+            int w = args.length > 1 ? parseInt(args[1], 854) : 854;
+            int h = args.length > 2 ? parseInt(args[2], 480) : 480;
+            int br = args.length > 3 ? parseInt(args[3], 1000000) : 1000000;
+            int fps = args.length > 4 ? parseInt(args[4], 24) : 24;
+            runVideo(w, h, br, fps);
+        }
+    }
+
+    private static int parseInt(String s, int def) {
+        try { return Integer.parseInt(s); } catch (Exception e) { return def; }
+    }
+
+    private static Context resolveShellContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thread = at.getMethod("systemMain").invoke(null);
+            Context sysCtx = (Context) at.getMethod("getSystemContext").invoke(thread);
+            return new ContextWrapper(sysCtx) {
+                @Override public String getPackageName() { return "com.android.shell"; }
+                @Override public String getOpPackageName() { return "com.android.shell"; }
+            };
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int[] detectDisplaySize(Context ctx) {
+        int dw = 1920;
+        int dh = 1080;
+        try {
+            if (ctx != null) {
+                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+                if (d != null) {
+                    DisplayMetrics metrics = new DisplayMetrics();
+                    d.getRealMetrics(metrics);
+                    if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                        dw = metrics.widthPixels;
+                        dh = metrics.heightPixels;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{dw, dh};
+    }
+
+    private static void runVideo(int reqW, int reqH, int bitrate, int fps) {
+        Context ctx = resolveShellContext();
+        int[] dispSize = detectDisplaySize(ctx);
+        int srcW = dispSize[0];
+        int srcH = dispSize[1];
+        // Keep aspect ratio & align to multiples of 16 for MediaCodec
+        int outW = Math.max(320, (reqW / 16) * 16);
+        int outH = Math.max(180, (((outW * srcH) / srcW) / 16) * 16);
+
+        IBinder display = null;
+        MediaCodec codec = null;
+        Surface surface = null;
+
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            display = (IBinder) sc.getMethod("createDisplay", String.class, boolean.class)
+                    .invoke(null, "remok-live", false);
+
+            List<String> encoderNames = new ArrayList<>();
+            MediaCodecList mcl = new MediaCodecList(MediaCodecList.ALL_CODECS);
+            for (MediaCodecInfo info : mcl.getCodecInfos()) {
+                if (!info.isEncoder()) continue;
+                for (String t : info.getSupportedTypes()) {
+                    if ("video/avc".equalsIgnoreCase(t)) {
+                        encoderNames.add(info.getName());
+                        break;
+                    }
+                }
+            }
+            // Prefer c2.android.avc.encoder / software or working hardware encoder cleanly
+            encoderNames.sort((a, b) -> {
+                boolean aSw = a.startsWith("c2.android") || a.startsWith("OMX.google");
+                boolean bSw = b.startsWith("c2.android") || b.startsWith("OMX.google");
+                return Boolean.compare(aSw, bSw); // try hardware first, fallback to software
+            });
+
+            for (String encName : encoderNames) {
+                MediaCodec candidate = null;
+                try {
+                    candidate = MediaCodec.createByCodecName(encName);
+                    MediaFormat mf = MediaFormat.createVideoFormat("video/avc", outW, outH);
+                    mf.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                    mf.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+                    mf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+                    mf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100000L);
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        mf.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                    }
+                    candidate.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    surface = candidate.createInputSurface();
+                    candidate.start();
+                    codec = candidate;
+                    break;
+                } catch (Throwable ignored) {
+                    if (candidate != null) {
+                        try { candidate.release(); } catch (Exception ignored2) {}
+                    }
+                    surface = null;
+                }
+            }
+
+            if (codec == null || surface == null) {
+                System.out.write("ERR:No working H264 encoder\n".getBytes("UTF-8"));
+                System.out.flush();
+                return;
+            }
+
+            sc.getMethod("openTransaction").invoke(null);
+            try {
+                sc.getMethod("setDisplaySurface", IBinder.class, Surface.class).invoke(null, display, surface);
+                sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class)
+                        .invoke(null, display, 0, new Rect(0, 0, srcW, srcH), new Rect(0, 0, outW, outH));
+                sc.getMethod("setDisplayLayerStack", IBinder.class, int.class).invoke(null, display, 0);
+            } finally {
+                sc.getMethod("closeTransaction").invoke(null);
+            }
+
+            // Header: RMKV + width + height
+            OutputStream out = System.out;
+            ByteBuffer hdr = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+            hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put((byte) 'V');
+            hdr.putInt(outW);
+            hdr.putInt(outH);
+            out.write(hdr.array());
+            out.flush();
+
+            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            byte[] xfer = new byte[262144];
+            while (true) {
+                int idx = codec.dequeueOutputBuffer(bi, 100000L);
+                if (idx >= 0) {
+                    ByteBuffer buf = codec.getOutputBuffer(idx);
+                    if (buf != null && bi.size > 0) {
+                        buf.position(bi.offset);
+                        buf.limit(bi.offset + bi.size);
+                        int rem = bi.size;
+                        while (rem > 0) {
+                            int n = Math.min(rem, xfer.length);
+                            buf.get(xfer, 0, n);
+                            out.write(xfer, 0, n);
+                            rem -= n;
+                        }
+                        out.flush();
+                    }
+                    codec.releaseOutputBuffer(idx, false);
+                    if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+            }
+        } catch (Throwable t) {
+            try {
+                System.out.write(("ERR:" + t.getMessage() + "\n").getBytes("UTF-8"));
+                System.out.flush();
+            } catch (Exception ignored) {}
+        } finally {
+            if (codec != null) {
+                try { codec.stop(); } catch (Exception ignored) {}
+                try { codec.release(); } catch (Exception ignored) {}
+            }
+            if (surface != null) {
+                try { surface.release(); } catch (Exception ignored) {}
+            }
+            if (display != null) {
+                try {
+                    Class.forName("android.view.SurfaceControl")
+                            .getMethod("destroyDisplay", IBinder.class).invoke(null, display);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static void runAudio(boolean allowMicFallback) {
+        Context shellCtx = resolveShellContext();
+        int[] sources = allowMicFallback
+                ? new int[]{MediaRecorder.AudioSource.REMOTE_SUBMIX, MediaRecorder.AudioSource.CAMCORDER, MediaRecorder.AudioSource.MIC}
+                : new int[]{MediaRecorder.AudioSource.REMOTE_SUBMIX};
+        int[][] configs = {
+                {48000, AudioFormat.CHANNEL_IN_STEREO, 2},
+                {48000, AudioFormat.CHANNEL_IN_MONO, 1},
+                {44100, AudioFormat.CHANNEL_IN_STEREO, 2},
+                {44100, AudioFormat.CHANNEL_IN_MONO, 1}
+        };
+
+        AudioRecord rec = null;
+        int chosenRate = 48000;
+        int chosenCh = 2;
+        byte modeTag = 'S'; // 'S' = internal submix, 'M' = TV room mic
+
+        outer:
+        for (int src : sources) {
+            for (int[] cfg : configs) {
+                int rate = cfg[0];
+                int chMask = cfg[1];
+                int chCount = cfg[2];
+                try {
+                    int minBuf = AudioRecord.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) continue;
+                    int bufSize = Math.max(minBuf * 2, rate * chCount * 2 / 10);
+                    AudioRecord.Builder b = new AudioRecord.Builder()
+                            .setAudioSource(src)
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(rate)
+                                    .setChannelMask(chMask)
+                                    .build())
+                            .setBufferSizeInBytes(bufSize);
+                    if (shellCtx != null && Build.VERSION.SDK_INT >= 31) {
+                        b.setContext(shellCtx);
+                    }
+                    AudioRecord candidate = b.build();
+                    if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                        rec = candidate;
+                        chosenRate = rate;
+                        chosenCh = chCount;
+                        modeTag = (src == MediaRecorder.AudioSource.REMOTE_SUBMIX) ? (byte) 'S' : (byte) 'M';
+                        break outer;
+                    }
+                    candidate.release();
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        if (rec == null) {
+            try {
+                System.out.write("ERR:TV OS blocks system audio capture (REMOTE_SUBMIX unavailable)\n".getBytes("UTF-8"));
+                System.out.flush();
+            } catch (Exception ignored) {}
+            return;
+        }
+
+        try {
+            int outRate = chosenRate / 2;
+            OutputStream out = System.out;
+            ByteBuffer hdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put(modeTag);
+            hdr.putInt(outRate);
+            out.write(hdr.array());
+            out.flush();
+
+            rec.startRecording();
+            int inSamplesPerFrame = chosenRate / 50;
+            int inBytesLen = inSamplesPerFrame * chosenCh * 2;
+            byte[] inBuf = new byte[inBytesLen];
+            byte[] outBuf = new byte[(inSamplesPerFrame / 2) * 2];
+
+            while (true) {
+                int n = rec.read(inBuf, 0, inBuf.length);
+                if (n <= 0) {
+                    if (n < 0) break;
+                    continue;
+                }
+                int outIdx = 0;
+                if (chosenCh == 2) {
+                    for (int i = 0; i + 7 < n && outIdx + 1 < outBuf.length; i += 8) {
+                        int l0 = (short) ((inBuf[i] & 0xFF) | (inBuf[i + 1] << 8));
+                        int r0 = (short) ((inBuf[i + 2] & 0xFF) | (inBuf[i + 3] << 8));
+                        int l1 = (short) ((inBuf[i + 4] & 0xFF) | (inBuf[i + 5] << 8));
+                        int r1 = (short) ((inBuf[i + 6] & 0xFF) | (inBuf[i + 7] << 8));
+                        int mixed = (l0 + r0 + l1 + r1) >> 2;
+                        outBuf[outIdx++] = (byte) (mixed & 0xFF);
+                        outBuf[outIdx++] = (byte) ((mixed >> 8) & 0xFF);
+                    }
+                } else {
+                    for (int i = 0; i + 3 < n && outIdx + 1 < outBuf.length; i += 4) {
+                        int s0 = (short) ((inBuf[i] & 0xFF) | (inBuf[i + 1] << 8));
+                        int s1 = (short) ((inBuf[i + 2] & 0xFF) | (inBuf[i + 3] << 8));
+                        int mixed = (s0 + s1) >> 1;
+                        outBuf[outIdx++] = (byte) (mixed & 0xFF);
+                        outBuf[outIdx++] = (byte) ((mixed >> 8) & 0xFF);
+                    }
+                }
+                if (outIdx > 0) {
+                    out.write(outBuf, 0, outIdx);
+                    out.flush();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { rec.stop(); } catch (Exception ignored) {}
+            try { rec.release(); } catch (Exception ignored) {}
+        }
+    }
+}

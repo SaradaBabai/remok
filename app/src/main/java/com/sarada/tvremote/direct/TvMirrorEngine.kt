@@ -54,10 +54,10 @@ data class MirrorStreamStats(
 
 /**
  * Real-time TV Mirror engine over a dedicated multiplexed ADB TCP socket:
- * 1) Hardware H.264 stream (`screenrecord --output-format=h264`) -> MediaCodec SurfaceView (15-30 FPS, <150ms lag)
- *    with automatic fallback to adaptive screencap frames if a TV OEM lacks H.264 stdout streaming.
- * 2) Adaptive Quality engine that adjusts resolution & bitrate based on live network speed & Wi-Fi/5G link.
- * 3) Concurrent TV Audio stream via `remok-audio.dex` (`REMOTE_SUBMIX`) -> low-latency `AudioTrack`.
+ * 1) On-TV `remok-agent.dex` (`SurfaceControl` + H.264 `MediaCodec`) -> Phone `MediaCodec` `SurfaceView`,
+ *    with fallback to `/system/bin/screenrecord` and adaptive screencap frames.
+ * 2) Adaptive Bitrate controller (`AUTO` / `720p` / `480p` / `360p`) tuned to live throughput & stalls.
+ * 3) Concurrent TV Audio stream (`REMOTE_SUBMIX` when supported by TV OS) -> low-latency `AudioTrack`.
  */
 class TvMirrorEngine(
     private val context: Context,
@@ -82,7 +82,7 @@ class TvMirrorEngine(
     @Volatile private var isAudioMuted: Boolean = false
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var restartVideoSignal: Boolean = false
-    @Volatile private var pushedAudioDexTarget: String? = null
+    @Volatile private var pushedAgentTarget: String? = null
 
     private var currentHost: String = ""
     private var currentPort: Int = 5555
@@ -94,7 +94,6 @@ class TvMirrorEngine(
             try {
                 c.setOutputSurface(surface)
             } catch (_: Exception) {
-                // Next IDR/config cycle recreates decoder cleanly
                 restartVideoSignal = true
             }
         }
@@ -148,6 +147,7 @@ class TvMirrorEngine(
             try {
                 val mux = directAdb.openDedicatedMultiplexSession(currentHost, currentPort)
                 session = mux
+                ensureAgentPushed(mux)
                 audioJob = launch { runAudioLoop(mux) }
                 videoJob = launch { runVideoLoop(mux) }
             } catch (ce: CancellationException) {
@@ -175,6 +175,14 @@ class TvMirrorEngine(
         scope = null
     }
 
+    private suspend fun ensureAgentPushed(mux: DirectAdbClient.AdbMultiplexSession) {
+        val targetKey = "$currentHost:$currentPort"
+        if (pushedAgentTarget == targetKey) return
+        val dexBytes = context.assets.open("remok-agent.dex").use { it.readBytes() }
+        mux.pushFileViaSync("/data/local/tmp/remok-agent.dex", dexBytes)
+        pushedAgentTarget = targetKey
+    }
+
     private fun pickInitialAutoTier(): MirrorQuality {
         val isTailscale = currentHost.startsWith("100.")
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -188,9 +196,9 @@ class TvMirrorEngine(
     }
 
     private suspend fun runVideoLoop(mux: DirectAdbClient.AdbMultiplexSession) {
-        var useSizeFlag = true
-        var useExecService = true
-        var h264Failures = 0
+        var useAgent = true
+        var useScreenrecord = false
+        var failures = 0
 
         while (scope?.isActive == true && !mux.closed) {
             if (isPaused) {
@@ -206,9 +214,11 @@ class TvMirrorEngine(
                 error = null,
             )
 
-            val sizeArg = if (useSizeFlag) " --size ${tier.width}x${tier.height}" else ""
-            val svcPrefix = if (useExecService) "exec:" else "shell:"
-            val cmd = "${svcPrefix}screenrecord --output-format=h264$sizeArg --bit-rate ${tier.bitrateBps} --time-limit 180 -"
+            val cmd = if (useAgent) {
+                "exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent video ${tier.width} ${tier.height} ${tier.bitrateBps} 24"
+            } else {
+                "exec:screenrecord --output-format=h264 --size ${tier.width}x${tier.height} --bit-rate ${tier.bitrateBps} --time-limit 180 -"
+            }
 
             val streamStartMs = System.currentTimeMillis()
             var receivedNalCount = 0
@@ -223,6 +233,8 @@ class TvMirrorEngine(
             try {
                 stream = mux.openStream(cmd)
                 val parser = AnnexBNalParser()
+                val headerBuf = ByteArrayOutputStream()
+                var agentHeaderParsed = !useAgent
                 var sps: ByteArray? = null
                 var pps: ByteArray? = null
                 var configuredW = tier.width
@@ -233,16 +245,40 @@ class TvMirrorEngine(
                     if (isPaused || restartVideoSignal || mux.closed) break
                     bytesInWindow += chunk.size
 
-                    // Detect plain-text shell error from TV before any NAL start code arrives
-                    if (receivedNalCount == 0 && chunk.size < 300) {
-                        val txt = chunk.toString(Charsets.UTF_8)
-                        if ("invalid" in txt.lowercase() || "not found" in txt.lowercase() || "error" in txt.lowercase() || "usage:" in txt.lowercase()) {
+                    val payload: ByteArray
+                    if (!agentHeaderParsed) {
+                        headerBuf.write(chunk)
+                        val hb = headerBuf.toByteArray()
+                        val txt = hb.toString(Charsets.UTF_8)
+                        if (txt.startsWith("ERR:")) {
                             streamTextErr = txt.trim()
                             break
                         }
+                        if (hb.size < 12) continue
+                        if (hb[0] == 'R'.code.toByte() && hb[1] == 'M'.code.toByte()
+                            && hb[2] == 'K'.code.toByte() && hb[3] == 'V'.code.toByte()
+                        ) {
+                            configuredW = ByteBuffer.wrap(hb, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(320, 1920)
+                            configuredH = ByteBuffer.wrap(hb, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(180, 1080)
+                            agentHeaderParsed = true
+                            payload = if (hb.size > 12) hb.copyOfRange(12, hb.size) else ByteArray(0)
+                        } else {
+                            streamTextErr = txt.take(120)
+                            break
+                        }
+                    } else {
+                        if (!useAgent && receivedNalCount == 0 && chunk.size < 300) {
+                            val txt = chunk.toString(Charsets.UTF_8)
+                            if ("error" in txt.lowercase() || "unable" in txt.lowercase() || "invalid" in txt.lowercase()) {
+                                streamTextErr = txt.trim()
+                                break
+                            }
+                        }
+                        payload = chunk
                     }
 
-                    val nals = parser.feed(chunk)
+                    if (payload.isEmpty()) continue
+                    val nals = parser.feed(payload)
                     for (nal in nals) {
                         if (nal.size < 5) continue
                         receivedNalCount++
@@ -278,7 +314,7 @@ class TvMirrorEngine(
                     }
 
                     val now = System.currentTimeMillis()
-                    if (now - windowStartMs >= 2400L) {
+                    if (now - windowStartMs >= 2200L) {
                         val elapsedSec = ((now - windowStartMs) / 1000.0).coerceAtLeast(0.5)
                         val curKbps = ((bytesInWindow * 8.0) / 1000.0 / elapsedSec).toInt()
                         val curFps = (framesInWindow / elapsedSec).toInt()
@@ -292,8 +328,8 @@ class TvMirrorEngine(
                         // Adaptive Bitrate Engine in AUTO mode
                         if (userQuality == MirrorQuality.AUTO && receivedNalCount > 5) {
                             val stallMs = now - lastFrameMs
-                            val lowRate = curKbps < (tier.bitrateBps / 1000.0) * 0.40 && curFps < 10
-                            if (stallMs > 1100L || lowRate) {
+                            val lowRate = curKbps < (tier.bitrateBps / 1000.0) * 0.35 && curFps < 8
+                            if (stallMs > 1400L || lowRate) {
                                 stableHealthyWindows = 0
                                 val nextDown = when (tier) {
                                     MirrorQuality.HIGH -> MirrorQuality.MEDIUM
@@ -305,7 +341,7 @@ class TvMirrorEngine(
                                     restartVideoSignal = true
                                     break
                                 }
-                            } else if (curFps >= 20) {
+                            } else if (curFps >= 14) {
                                 stableHealthyWindows++
                                 if (stableHealthyWindows >= 6) {
                                     stableHealthyWindows = 0
@@ -339,25 +375,19 @@ class TvMirrorEngine(
             if (isPaused || restartVideoSignal || mux.closed) continue
 
             val runDur = System.currentTimeMillis() - streamStartMs
-            if (receivedNalCount == 0 && runDur < 4000L) {
-                h264Failures++
-                if (useSizeFlag && h264Failures == 1) {
-                    // Retry without explicit --size on strict OEM chipsets
-                    useSizeFlag = false
+            if (receivedNalCount == 0 && runDur < 4500L) {
+                failures++
+                if (useAgent && failures == 1) {
+                    useAgent = false
+                    useScreenrecord = true
                     continue
                 }
-                if (useExecService && h264Failures == 2) {
-                    useExecService = false
-                    continue
-                }
-                if (h264Failures >= 3) {
-                    // Seamless fallback to Adaptive Fast Snapshot Mode
+                if (useScreenrecord && failures >= 2) {
                     runAdaptiveSnapshotFallback(streamTextErr)
                     return
                 }
             } else {
-                // Normal 180s time-limit roll or minor glitch -> cleanly roll next segment
-                h264Failures = 0
+                failures = 0
             }
             delay(80)
         }
@@ -366,7 +396,7 @@ class TvMirrorEngine(
     private suspend fun runAdaptiveSnapshotFallback(reason: String) {
         _stats.value = _stats.value.copy(
             modeLabel = "Snapshot Fallback",
-            error = if (reason.isNotBlank()) "H.264 unsupported ($reason) — adaptive frames active" else null,
+            error = if (reason.isNotBlank()) "Live H.264 unavailable ($reason) — adaptive frames active" else null,
         )
         while (scope?.isActive == true) {
             if (isPaused) {
@@ -469,7 +499,6 @@ class TvMirrorEngine(
                     break
                 }
             }
-            // Drop intermediate backed-up frames so screen never lags behind TV!
             for (i in readyIds.indices) {
                 val isLast = (i == readyIds.lastIndex)
                 dec.releaseOutputBuffer(readyIds[i], isLast)
@@ -490,18 +519,11 @@ class TvMirrorEngine(
 
     private suspend fun runAudioLoop(mux: DirectAdbClient.AdbMultiplexSession) {
         try {
-            val targetKey = "$currentHost:$currentPort"
-            if (pushedAudioDexTarget != targetKey) {
-                val dexBytes = context.assets.open("remok-audio.dex").use { it.readBytes() }
-                mux.pushFileViaSync("/data/local/tmp/remok-audio.dex", dexBytes)
-                pushedAudioDexTarget = targetKey
-            }
-
-            val aStream = mux.openStream("exec:CLASSPATH=/data/local/tmp/remok-audio.dex app_process / TvAudioStreamer")
+            ensureAgentPushed(mux)
+            val aStream = mux.openStream("exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent audio 0")
             try {
                 val headerBuf = ByteArrayOutputStream()
                 var sampleRate = 0
-                val leftOver = ByteArrayOutputStream()
 
                 for (chunk in aStream.incoming) {
                     if (mux.closed) break
@@ -512,13 +534,13 @@ class TvMirrorEngine(
                         if (strHead.startsWith("ERR:")) {
                             _stats.value = _stats.value.copy(
                                 audioSupported = false,
-                                audioState = "Blocked by TV OS / DRM",
+                                audioState = "TV OS blocks audio",
                             )
                             return
                         }
                         if (hb.size >= 8) {
                             if (hb[0] == 'R'.code.toByte() && hb[1] == 'M'.code.toByte()
-                                && hb[2] == 'K'.code.toByte() && hb[3] == 'A'.code.toByte()
+                                && hb[2] == 'K'.code.toByte()
                             ) {
                                 sampleRate = ByteBuffer.wrap(hb, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
                                 if (sampleRate !in 8000..48000) sampleRate = 24000
@@ -533,14 +555,13 @@ class TvMirrorEngine(
                             } else {
                                 _stats.value = _stats.value.copy(
                                     audioSupported = false,
-                                    audioState = "Audio unavailable on TV",
+                                    audioState = "TV OS blocks audio",
                                 )
                                 return
                             }
                         }
                     } else {
                         if (isPaused) continue
-                        // Drain stale queued audio packets if network bursts so A/V stays synced!
                         var latestChunk = chunk
                         var skipped = 0
                         while (skipped < 6) {
@@ -562,7 +583,7 @@ class TvMirrorEngine(
         } catch (_: Exception) {
             _stats.value = _stats.value.copy(
                 audioSupported = false,
-                audioState = "Audio unavailable (Video live)",
+                audioState = "TV OS blocks audio",
             )
         }
     }
@@ -572,7 +593,7 @@ class TvMirrorEngine(
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3840)
-        val bufBytes = minOf(minBuf * 2, sampleRate / 4) // ~125ms low-latency buffer
+        val bufBytes = minOf(minBuf * 2, sampleRate / 4)
         val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -644,7 +665,6 @@ class TvMirrorEngine(
             return if (is4) {
                 raw.copyOfRange(start, end)
             } else {
-                // Upgrade 3-byte start code (00 00 01) to 4-byte (00 00 00 01)
                 val bodyLen = (end - start) - 3
                 val out = ByteArray(4 + bodyLen)
                 out[3] = 1
