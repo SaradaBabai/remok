@@ -290,17 +290,22 @@ private fun TvRemoteApp(
     var showOtaDialog by remember { mutableStateOf(false) }
     var otaDismissed by remember { mutableStateOf(false) }
     var lastOtaCheckMs by remember { mutableLongStateOf(0L) }
+    var lastAutoPromptedOtaTag by rememberSaveable { mutableStateOf("") }
     var wolMacInput by remember { mutableStateOf(WakeOnLan.savedMac(context)) }
 
     fun checkOtaSilently(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastOtaCheckMs < 15_000L) return
+        if (!force && now - lastOtaCheckMs < 5_000L) return
         lastOtaCheckMs = now
         scope.launch {
             runCatching { OtaUpdater.checkLatestRelease(context) }
                 .onSuccess { rel ->
                     if (rel.versionTag != otaInfo?.versionTag) otaDismissed = false
                     otaInfo = rel
+                    if (rel.updateAvailable && rel.versionTag != lastAutoPromptedOtaTag && !otaDownloading) {
+                        lastAutoPromptedOtaTag = rel.versionTag
+                        showOtaDialog = true
+                    }
                 }
         }
     }
@@ -583,7 +588,7 @@ private fun TvRemoteApp(
         val owner = context as? LifecycleOwner
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                checkOtaSilently(force = false)
+                checkOtaSilently(force = true)
             }
         }
         owner?.lifecycle?.addObserver(obs)
@@ -607,8 +612,8 @@ private fun TvRemoteApp(
                 refreshDetails()
             }
             ticks++
-            if (ticks % 85 == 0) {
-                checkOtaSilently(force = false)
+            if (ticks % 6 == 0) {
+                checkOtaSilently(force = true)
             }
         }
     }
@@ -1325,6 +1330,30 @@ private fun TvRemoteApp(
 
     if (showSmartKbdDialog) {
         var modalTxt by remember { mutableStateOf("") }
+        val sendAndSubmitSmartKbd: (Boolean) -> Unit = { submitSearch ->
+            val t = modalTxt.trim()
+            if (t.isNotEmpty()) {
+                modalTxt = ""
+                runTvAction(
+                    {
+                        api.sendText(t)
+                        if (submitSearch) {
+                            delay(140)
+                            api.sendKey("KEYCODE_ENTER")
+                        }
+                    },
+                    {
+                        directTv.sendText(t)
+                        if (submitSearch) {
+                            delay(140)
+                            directTv.sendKey("KEYCODE_ENTER")
+                        }
+                    },
+                )
+            } else if (submitSearch) {
+                runTvAction({ api.sendKey("KEYCODE_ENTER") }, { directTv.sendKey("KEYCODE_ENTER") })
+            }
+        }
         AlertDialog(
             onDismissRequest = { showSmartKbdDialog = false },
             title = { Text("Smart Keyboard") },
@@ -1335,14 +1364,8 @@ private fun TvRemoteApp(
                         onValueChange = { modalTxt = it },
                         placeholder = { Text("Type text or search for TV...") },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = {
-                            if (modalTxt.isNotBlank()) {
-                                val t = modalTxt
-                                modalTxt = ""
-                                runTvAction({ api.sendText(t) }, { directTv.sendText(t) })
-                            }
-                        }),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { sendAndSubmitSmartKbd(true) }),
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1353,7 +1376,7 @@ private fun TvRemoteApp(
                             modifier = Modifier.weight(1f),
                         ) { Text("⌫ Del", fontSize = 12.sp) }
                         FilledTonalButton(
-                            onClick = { runTvAction({ api.sendKey("KEYCODE_SEARCH") }, { directTv.sendKey("KEYCODE_SEARCH") }) },
+                            onClick = { sendAndSubmitSmartKbd(true) },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1f),
                         ) { Text("🔍 Search", fontSize = 12.sp) }
@@ -1367,11 +1390,7 @@ private fun TvRemoteApp(
             },
             confirmButton = {
                 Button(onClick = {
-                    if (modalTxt.isNotBlank()) {
-                        val t = modalTxt
-                        modalTxt = ""
-                        runTvAction({ api.sendText(t) }, { directTv.sendText(t) })
-                    }
+                    sendAndSubmitSmartKbd(false)
                     showSmartKbdDialog = false
                 }) { Text("Send") }
             },
@@ -3319,6 +3338,7 @@ private fun TvMirrorDialog(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val dialogScope = rememberCoroutineScope()
     val activity = context as? Activity
     val view = LocalView.current
 
@@ -3340,13 +3360,16 @@ private fun TvMirrorDialog(
         val clean = txt.trim()
         if (clean.isNotEmpty()) {
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            if (remoteConnected && !demoMode) {
-                onSendText(clean)
-            } else if (!demoMode) {
-                engine.sendInputTextAdb(clean)
-            }
-            if (pressEnter) {
-                onKey("KEYCODE_ENTER")
+            dialogScope.launch {
+                if (remoteConnected && !demoMode) {
+                    onSendText(clean)
+                } else if (!demoMode) {
+                    engine.sendInputTextAdb(clean)
+                }
+                if (pressEnter) {
+                    delay(160)
+                    onKey("KEYCODE_ENTER")
+                }
             }
         }
     }
@@ -3995,6 +4018,14 @@ private fun LiveMirrorTypingBar(
             .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
             .padding(8.dp),
     ) {
+        val sendAndSubmit: (Boolean) -> Unit = { submitSearch ->
+            val clean = value.trim()
+            if (clean.isNotEmpty()) {
+                onSend(submitSearch)
+            } else if (submitSearch) {
+                onKey("KEYCODE_ENTER")
+            }
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -4005,8 +4036,8 @@ private fun LiveMirrorTypingBar(
                 onValueChange = onValueChange,
                 placeholder = { Text("Type text / search on TV...", fontSize = 12.sp) },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (value.isNotBlank()) onSend(true) }),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { sendAndSubmit(true) }),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(1f),
             )
@@ -4023,19 +4054,30 @@ private fun LiveMirrorTypingBar(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            listOf(
-                "⌫ Del" to "KEYCODE_DEL",
-                "Space" to "KEYCODE_SPACE",
-                "🔍 Search" to "KEYCODE_SEARCH",
-                "↵ Enter" to "KEYCODE_ENTER",
-            ).forEach { (lbl, code) ->
-                FilledTonalButton(
-                    onClick = { onKey(code) },
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) { Text(lbl, fontSize = 10.sp, maxLines = 1) }
-            }
+            FilledTonalButton(
+                onClick = { onKey("KEYCODE_DEL") },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            ) { Text("⌫ Del", fontSize = 10.sp, maxLines = 1) }
+            FilledTonalButton(
+                onClick = { onKey("KEYCODE_SPACE") },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            ) { Text("Space", fontSize = 10.sp, maxLines = 1) }
+            FilledTonalButton(
+                onClick = { sendAndSubmit(true) },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            ) { Text("🔍 Search", fontSize = 10.sp, maxLines = 1) }
+            FilledTonalButton(
+                onClick = { onKey("KEYCODE_ENTER") },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            ) { Text("↵ Enter", fontSize = 10.sp, maxLines = 1) }
         }
     }
 }

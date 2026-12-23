@@ -70,7 +70,7 @@ object OtaUpdater {
     suspend fun checkLatestRelease(context: Context): OtaReleaseInfo =
         withContext(Dispatchers.IO) {
             val repo = DEFAULT_GITHUB_REPO
-            val url = URL("https://api.github.com/repos/$repo/releases/latest")
+            val url = URL("https://api.github.com/repos/$repo/releases/latest?t=${System.currentTimeMillis()}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 useCaches = false
