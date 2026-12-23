@@ -262,8 +262,6 @@ private fun TvRemoteApp(
     var pendingPcConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     var otaInfo by remember { mutableStateOf<OtaReleaseInfo?>(null) }
-    var otaRepoInput by remember { mutableStateOf(OtaUpdater.savedRepo(context)) }
-    var otaChecking by remember { mutableStateOf(false) }
     var otaDownloading by remember { mutableStateOf(false) }
     var otaProgress by remember { mutableStateOf(0f) }
     var showOtaDialog by remember { mutableStateOf(false) }
@@ -272,7 +270,6 @@ private fun TvRemoteApp(
     var wolMacInput by remember { mutableStateOf(WakeOnLan.savedMac(context)) }
 
     fun checkOtaSilently(force: Boolean = false) {
-        if (OtaUpdater.savedRepo(context).isBlank()) return
         val now = System.currentTimeMillis()
         if (!force && now - lastOtaCheckMs < 15_000L) return
         lastOtaCheckMs = now
@@ -287,8 +284,7 @@ private fun TvRemoteApp(
 
     fun startQuickOtaInstall() {
         val rel = otaInfo ?: return
-        val url = rel.apkDownloadUrl
-        if (url == null) {
+        if (rel.apkDownloadUrl == null) {
             uriHandler.openUri(rel.htmlUrl)
             showOtaDialog = false
             return
@@ -298,13 +294,20 @@ private fun TvRemoteApp(
             otaDownloading = true
             otaProgress = 0f
             try {
-                val launched = OtaUpdater.downloadAndInstallApk(context, url) { p ->
-                    otaProgress = p
-                }
-                if (!launched) {
-                    infoBanner = "Enable 'Allow from this source' in Android Settings, then tap Install again."
-                } else {
-                    showOtaDialog = false
+                when (val result = OtaUpdater.downloadAndInstallApk(context, rel) { p -> otaProgress = p }) {
+                    OtaInstallResult.LaunchedInstaller -> {
+                        showOtaDialog = false
+                        infoBanner = "Update installer opened — confirm Update on your screen."
+                    }
+                    OtaInstallResult.NeedsUnknownSourcePermission -> {
+                        infoBanner = "Enable 'Allow from this source' in Settings, then tap Install again."
+                    }
+                    is OtaInstallResult.SignatureMismatch -> {
+                        showOtaDialog = false
+                        otaDismissed = true
+                        errorBanner = "Installed build uses an older debug key. Uninstall Remok once and install ${rel.versionTag} from the release page — all future updates will install automatically!"
+                        uriHandler.openUri(result.releasePageUrl)
+                    }
                 }
             } catch (e: Exception) {
                 errorBanner = "Update download failed: ${e.message}"
@@ -1081,38 +1084,6 @@ private fun TvRemoteApp(
                                 }
                             }
                         },
-                    )
-                    AppUpdatesSection(
-                        currentVersion = OtaUpdater.currentVersionName(context),
-                        repoInput = otaRepoInput,
-                        onRepoChange = { otaRepoInput = it },
-                        onSaveRepo = {
-                            OtaUpdater.saveRepo(context, otaRepoInput)
-                            infoBanner = if (otaRepoInput.isBlank()) "Cleared GitHub update repository." else "Saved OTA repo: ${otaRepoInput.trim()}"
-                        },
-                        checking = otaChecking,
-                        otaInfo = otaInfo,
-                        onCheckUpdates = {
-                            scope.launch {
-                                otaChecking = true
-                                try {
-                                    OtaUpdater.saveRepo(context, otaRepoInput)
-                                    val rel = OtaUpdater.checkLatestRelease(context, otaRepoInput)
-                                    otaInfo = rel
-                                    otaDismissed = false
-                                    if (rel.updateAvailable) {
-                                        showOtaDialog = true
-                                    } else {
-                                        infoBanner = "You're on the latest version (v${OtaUpdater.currentVersionName(context)})."
-                                    }
-                                } catch (e: Exception) {
-                                    errorBanner = "Update check failed: ${e.message}"
-                                } finally {
-                                    otaChecking = false
-                                }
-                            }
-                        },
-                        onOpenUpdateDialog = { showOtaDialog = true },
                     )
                     if (showPcSection || api.serverUrl.isNotBlank() || pcOnline) {
                         PcAndLinkSection(
@@ -3196,76 +3167,6 @@ private fun ConnectTvDialog(
             }
         },
     )
-}
-
-@Composable
-private fun AppUpdatesSection(
-    currentVersion: String,
-    repoInput: String,
-    onRepoChange: (String) -> Unit,
-    onSaveRepo: () -> Unit,
-    checking: Boolean,
-    otaInfo: OtaReleaseInfo?,
-    onCheckUpdates: () -> Unit,
-    onOpenUpdateDialog: () -> Unit,
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = ExpressiveColors.Panel),
-        shape = RoundedCornerShape(24.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(24.dp)),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = ExpressiveColors.Teal)
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("App Updates (OTA)", fontWeight = FontWeight.Bold)
-                    Text("Installed version: v$currentVersion", style = MaterialTheme.typography.bodySmall, color = ExpressiveColors.Muted)
-                }
-                if (otaInfo?.updateAvailable == true) {
-                    FilledTonalButton(onClick = onOpenUpdateDialog, shape = RoundedCornerShape(14.dp)) {
-                        Text("Install ${otaInfo.versionTag}", fontSize = 12.sp)
-                    }
-                }
-            }
-            Text(
-                "Checks GitHub Releases automatically on startup so users get bug fixes and new features in 1 tap.",
-                style = MaterialTheme.typography.bodySmall,
-                color = ExpressiveColors.Muted,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = repoInput,
-                    onValueChange = onRepoChange,
-                    placeholder = { Text("GitHub repo: owner/repo") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f),
-                )
-                FilledTonalButton(onClick = onSaveRepo, shape = RoundedCornerShape(16.dp)) {
-                    Text("Save")
-                }
-            }
-            Button(
-                onClick = onCheckUpdates,
-                enabled = !checking && repoInput.trim().contains('/'),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (checking) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Checking GitHub Releases...")
-                } else {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Check for Updates Now")
-                }
-            }
-        }
-    }
 }
 
 @Composable

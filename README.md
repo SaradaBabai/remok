@@ -8,9 +8,9 @@ A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to
 | :---: | :---: | :---: |
 | ![Remote Control](screenshots/01-remote.png) | ![Live Now Playing](screenshots/02-touchpad-home.png) | ![Remok AI Chat](screenshots/03-remok-ai.png) |
 
-| Apps & Direct Cast | Tailscale & Wake-on-LAN | App Updates (OTA) |
-| :---: | :---: | :---: |
-| ![Apps and Cast](screenshots/04-apps-cast.png) | ![Tailscale and WoL](screenshots/05-settings-wol-ota.png) | ![In-App OTA](screenshots/06-ota-updates.png) |
+| Apps & Direct Cast | Tailscale & Wake-on-LAN |
+| :---: | :---: |
+| ![Apps and Cast](screenshots/04-apps-cast.png) | ![Tailscale and WoL](screenshots/05-settings-wol-ota.png) |
 
 ---
 
@@ -40,7 +40,7 @@ A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to
 ## Publishing OTA Updates (For Repo Owner)
 
 Once you push this repo to GitHub (`owner/repo`):
-1. Set `DEFAULT_GITHUB_REPO = "owner/repo"` in `app/src/main/java/com/sarada/tvremote/data/OtaUpdater.kt` (users can also enter/override `owner/repo` in **Settings -> App Updates (OTA)**).
+1. Set `DEFAULT_GITHUB_REPO = "owner/repo"` in `app/src/main/java/com/sarada/tvremote/data/OtaUpdater.kt` (pre-configured automatically for `SaradaBabai/remok`).
 2. Whenever you push fixes or new features, bump `versionCode` / `versionName` in `app/build.gradle.kts`, then tag & push:
    ```bash
    git add .
