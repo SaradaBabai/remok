@@ -1,0 +1,3127 @@
+package com.sarada.tvremote
+
+import android.content.Context
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.sarada.tvremote.data.*
+import com.sarada.tvremote.direct.DirectAdbClient
+import com.sarada.tvremote.direct.DirectTvClient
+import com.sarada.tvremote.direct.DirectTvState
+import com.sarada.tvremote.direct.LocalChatEngine
+import com.sarada.tvremote.direct.LocalMediaCastServer
+import com.sarada.tvremote.direct.TailscaleHelper
+import com.sarada.tvremote.ui.theme.ExpressiveColors
+import com.sarada.tvremote.ui.theme.TVRemoteTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Calendar
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
+
+class MainActivity : ComponentActivity() {
+    private lateinit var directTv: DirectTvClient
+    private lateinit var directAdb: DirectAdbClient
+    private lateinit var localCastServer: LocalMediaCastServer
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val api = RemoteApi(applicationContext)
+        directTv = DirectTvClient(applicationContext)
+        directAdb = DirectAdbClient(applicationContext)
+        localCastServer = LocalMediaCastServer(applicationContext)
+        setContent {
+            TVRemoteTheme {
+                TvRemoteApp(api, directTv, directAdb, localCastServer)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        localCastServer.stop()
+        directTv.stopDiscovery()
+        directTv.disconnect()
+    }
+}
+
+private enum class NavTab(val label: String, val icon: ImageVector) {
+    Remote("Remote", Icons.Rounded.Tv),
+    Chat("Remok AI", Icons.Rounded.AutoAwesome),
+    Apps("Apps", Icons.Rounded.Apps),
+    Settings("Settings", Icons.Rounded.Settings),
+}
+
+private enum class ControlMode { AUTO, DIRECT }
+
+private enum class RemoteSubTab(val label: String) {
+    Dpad("Remote"),
+    Numpad("Keypad"),
+    Touchpad("Touch"),
+    More("More"),
+}
+
+private data class PinnedApp(val name: String, val target: String)
+
+private fun loadPinnedApps(context: Context): List<PinnedApp> {
+    val prefs = context.getSharedPreferences("tv_remote_prefs", Context.MODE_PRIVATE)
+    val raw = prefs.getString("pinned_apps_v1", "[]") ?: "[]"
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val target = o.optString("target").trim()
+            if (target.isEmpty()) null else PinnedApp(o.optString("name", target), target)
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun savePinnedApps(context: Context, list: List<PinnedApp>) {
+    val arr = JSONArray()
+    list.forEach { app ->
+        arr.put(JSONObject().put("name", app.name).put("target", app.target))
+    }
+    context.getSharedPreferences("tv_remote_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putString("pinned_apps_v1", arr.toString())
+        .apply()
+}
+
+private fun resolveFileMeta(context: Context, uri: Uri): Pair<String, String> {
+    var name = "media_${System.currentTimeMillis()}"
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (col >= 0 && !c.getString(col).isNullOrBlank()) {
+                name = c.getString(col)
+            }
+        }
+    }
+    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+    return name to mime
+}
+
+private fun loadLocalHistory(context: Context): List<AppHistoryEntry> {
+    val raw = context.getSharedPreferences("tv_remote_prefs", Context.MODE_PRIVATE)
+        .getString("local_app_history_v1", "[]") ?: "[]"
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            AppHistoryEntry(
+                appId = o.optString("appId"),
+                label = o.optString("label"),
+                lastSeen = o.optLong("lastSeen", 0L),
+                count = o.optInt("count", 1),
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun recordLocalHistory(context: Context, target: String) {
+    val clean = target.trim()
+    if (clean.isEmpty()) return
+    val label = if ("://" in clean) {
+        clean.removePrefix("https://").removePrefix("http://").substringBefore('/').removePrefix("www.")
+    } else DirectAdbClient.friendlyName(clean)
+    val now = System.currentTimeMillis() / 1000L
+    val current = loadLocalHistory(context).toMutableList()
+    val idx = current.indexOfFirst { it.appId == clean }
+    val nextCount = if (idx >= 0) current[idx].count + 1 else 1
+    if (idx >= 0) current.removeAt(idx)
+    current.add(0, AppHistoryEntry(clean, label, now, nextCount))
+    val arr = JSONArray()
+    current.take(25).forEach {
+        arr.put(JSONObject().put("appId", it.appId).put("label", it.label).put("lastSeen", it.lastSeen).put("count", it.count))
+    }
+    context.getSharedPreferences("tv_remote_prefs", Context.MODE_PRIVATE)
+        .edit().putString("local_app_history_v1", arr.toString()).apply()
+}
+
+private data class ChatBubble(
+    val isUser: Boolean,
+    val text: String,
+    val pendingPcAction: String? = null,
+    val pendingPcLabel: String? = null,
+    val steps: List<String> = emptyList(),
+    val suggestions: List<String> = emptyList(),
+)
+
+@Composable
+private fun TvRemoteApp(
+    api: RemoteApi,
+    directTv: DirectTvClient,
+    directAdb: DirectAdbClient,
+    localCastServer: LocalMediaCastServer,
+) {
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+
+    var currentTab by remember { mutableStateOf(NavTab.Remote) }
+    var remoteSubTab by remember { mutableStateOf(RemoteSubTab.Dpad) }
+    var controlMode by remember { mutableStateOf(ControlMode.AUTO) }
+    var demoMode by remember { mutableStateOf(false) }
+    var isSearching by remember { mutableStateOf(false) }
+    var netSnap by remember { mutableStateOf(TailscaleHelper.inspect(context)) }
+    var showPcSection by remember { mutableStateOf(api.serverUrl.isNotBlank()) }
+    var pcStatus by remember { mutableStateOf<RemoteStatus?>(null) }
+    var pcOnline by remember { mutableStateOf(false) }
+    val directState by directTv.state.collectAsState()
+    val directAdbState by directAdb.state.collectAsState()
+
+    var tvDetails by remember { mutableStateOf<TvDetails?>(null) }
+    var installedApps by remember { mutableStateOf<List<InstalledTvApp>>(emptyList()) }
+    var installedAppsAdbConnected by remember { mutableStateOf(false) }
+    var installedAppsLoading by remember { mutableStateOf(false) }
+    var installedAppsError by remember { mutableStateOf<String?>(null) }
+    var pinnedApps by remember { mutableStateOf(loadPinnedApps(context)) }
+    var castBusy by remember { mutableStateOf(false) }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
+    var infoBanner by remember { mutableStateOf<String?>(null) }
+
+    var showConnectDialog by remember { mutableStateOf(false) }
+    var showHdmiDialog by remember { mutableStateOf(false) }
+    var showNumpadDialog by remember { mutableStateOf(false) }
+    var showSmartKbdDialog by remember { mutableStateOf(false) }
+    var showPinLoginDialog by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
+    var showServerDialog by remember { mutableStateOf(false) }
+    var pendingPcConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    var otaInfo by remember { mutableStateOf<OtaReleaseInfo?>(null) }
+    var otaRepoInput by remember { mutableStateOf(OtaUpdater.savedRepo(context)) }
+    var otaChecking by remember { mutableStateOf(false) }
+    var otaDownloading by remember { mutableStateOf(false) }
+    var otaProgress by remember { mutableStateOf(0f) }
+    var showOtaDialog by remember { mutableStateOf(false) }
+    var otaDismissed by remember { mutableStateOf(false) }
+
+    val chatMessages = remember {
+        mutableStateListOf(
+            ChatBubble(
+                isUser = false,
+                text = "Hi! I'm Remok AI. Ask me to open any TV app, search inside apps, chain commands, clean RAM, or control your PC — no fixed scripts needed!",
+                suggestions = listOf(
+                    "Open Crunchyroll and search Solo Leveling",
+                    "List my installed TV apps",
+                    "Open YouTube and play Naatu Naatu",
+                ),
+            )
+        )
+    }
+
+    val useDirect = (controlMode == ControlMode.DIRECT) || !pcOnline
+
+    // Effective unified TV display state
+    val effectiveTvState = if (useDirect) directState.state else (pcStatus?.state ?: "disconnected")
+    val effectiveTvName = if (useDirect) {
+        directState.tvName ?: pcStatus?.tvName ?: "TV Remote"
+    } else {
+        pcStatus?.tvName ?: directState.tvName ?: "TV Remote"
+    }
+    val effectiveHost = if (useDirect) directState.host else pcStatus?.host
+    val effectiveIsOn = if (useDirect) directState.isOn else pcStatus?.isOn
+    val effectiveAppName = if (useDirect) {
+        directState.currentApp?.substringAfterLast('.')?.replaceFirstChar { it.uppercase() }
+    } else {
+        pcStatus?.currentAppName
+    }
+    val effectiveVol = if (useDirect) directState.volumeLevel else pcStatus?.volumeLevel
+    val effectiveMuted = if (useDirect) directState.muted else pcStatus?.muted
+    val effectiveDiscovered = remember(pcStatus?.discovered, directState.discovered) {
+        val map = linkedMapOf<String, DiscoveredTv>()
+        directState.discovered.forEach { map[it.host] = it }
+        pcStatus?.discovered?.forEach { map[it.host] = it }
+        map.values.toList()
+    }
+
+    suspend fun refreshStatus() {
+        netSnap = TailscaleHelper.inspect(context)
+
+        suspend fun applyStatus(st: RemoteStatus) {
+            pcStatus = st
+            pcOnline = true
+            if (!st.tunnelUrl.isNullOrBlank()) {
+                api.anywhereUrl = st.tunnelUrl
+            }
+            if (!st.host.isNullOrBlank()) {
+                directTv.savedHost = st.host
+                if (!st.tvName.isNullOrBlank()) directTv.savedName = st.tvName
+            }
+            if (errorBanner?.startsWith("Cannot reach PC") == true) {
+                errorBanner = null
+            }
+        }
+
+        val hasServer = api.serverUrl.isNotBlank() || !api.anywhereUrl.isNullOrBlank()
+        if (hasServer && controlMode != ControlMode.DIRECT) {
+            if (api.serverUrl.isNotBlank()) {
+                try {
+                    applyStatus(api.getStatus())
+                    return
+                } catch (_: UnauthorizedException) {
+                    pcOnline = true
+                    showPinLoginDialog = true
+                    return
+                } catch (_: Exception) {}
+            }
+            val fallback = api.anywhereUrl
+            if (!fallback.isNullOrBlank() && fallback != api.serverUrl) {
+                val prev = api.serverUrl
+                api.serverUrl = fallback
+                try {
+                    applyStatus(api.getStatus())
+                    infoBanner = "Switched to Anywhere Tunnel automatically."
+                    return
+                } catch (_: UnauthorizedException) {
+                    pcOnline = true
+                    showPinLoginDialog = true
+                    return
+                } catch (_: Exception) {
+                    api.serverUrl = prev
+                }
+            }
+        }
+
+        pcOnline = false
+        // Direct Phone -> TV mode: smart auto-select between Home Wi-Fi TV & Tailscale TV!
+        if (directTv.state.value.state == "disconnected") {
+            val savedTs = api.tailscaleTvIp
+            if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank() && !savedTs.isNullOrBlank()) {
+                try { directTv.connectOrPair(savedTs, "TV (Tailscale)") } catch (_: Exception) {}
+            } else if (directTv.savedHost != null) {
+                directTv.connectIfSaved()
+            }
+        }
+    }
+
+    suspend fun refreshDetails() {
+        if (!useDirect && pcOnline) {
+            try {
+                tvDetails = api.getTvDetails()
+                return
+            } catch (_: UnauthorizedException) {
+                showPinLoginDialog = true
+                return
+            } catch (_: Exception) {}
+        }
+        val adbHost = directState.host
+            ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+            ?: directTv.savedHost
+            ?: effectiveHost
+        if (!directAdbState.connected && !adbHost.isNullOrBlank()) {
+            directAdb.connect(adbHost)
+        }
+        val curAdb = directAdb.state.value
+        val localHist = loadLocalHistory(context)
+        if (curAdb.connected) {
+            if (api.tailscaleTvIp.isNullOrBlank()) {
+                directAdb.detectRemoteTailscaleIp()?.let { api.tailscaleTvIp = it }
+            }
+            try {
+                val det = directAdb.getTvDetails(directState.currentApp)
+                tvDetails = det.copy(appHistory = localHist)
+            } catch (e: Exception) {
+                tvDetails = TvDetails(
+                    foregroundName = effectiveAppName,
+                    nowPlayingState = null,
+                    nowPlayingTitle = null,
+                    nowPlayingApp = null,
+                    ramUsedMb = null,
+                    ramTotalMb = null,
+                    ramFreeMb = null,
+                    ramPercent = null,
+                    adbConnected = false,
+                    adbError = e.message,
+                    backgroundApps = emptyList(),
+                    appHistory = localHist,
+                )
+            }
+        } else {
+            tvDetails = TvDetails(
+                foregroundName = effectiveAppName,
+                nowPlayingState = null,
+                nowPlayingTitle = null,
+                nowPlayingApp = null,
+                ramUsedMb = null,
+                ramTotalMb = null,
+                ramFreeMb = null,
+                ramPercent = null,
+                adbConnected = false,
+                adbError = curAdb.error ?: "Tap Connect TV ADB (works directly without PC on Wi-Fi or Tailscale).",
+                backgroundApps = emptyList(),
+                appHistory = localHist,
+            )
+        }
+    }
+
+    suspend fun refreshInstalledApps() {
+        installedAppsLoading = true
+        try {
+            if (!useDirect && pcOnline) {
+                try {
+                    val res = api.getInstalledApps()
+                    installedAppsAdbConnected = res.adbConnected
+                    installedApps = res.apps
+                    installedAppsError = res.error
+                    return
+                } catch (_: UnauthorizedException) {
+                    showPinLoginDialog = true
+                    return
+                } catch (_: Exception) {}
+            }
+            val adbHost = directState.host ?: directTv.savedHost ?: effectiveHost
+            if (!directAdbState.connected && !adbHost.isNullOrBlank()) {
+                directAdb.connect(adbHost)
+            }
+            if (directAdb.state.value.connected) {
+                val apps = directAdb.listInstalledApps()
+                installedAppsAdbConnected = true
+                installedApps = apps
+                installedAppsError = null
+            } else {
+                installedAppsAdbConnected = false
+                installedAppsError = directAdb.state.value.error ?: "Connect Direct TV or tap Connect TV ADB in Settings."
+            }
+        } catch (e: Exception) {
+            installedAppsError = e.message
+        } finally {
+            installedAppsLoading = false
+        }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            castBusy = true
+            try {
+                val (fileName, mimeType) = resolveFileMeta(context, uri)
+                if (!useDirect && pcOnline) {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw Exception("Could not read selected file")
+                    val res = api.castFile(bytes, fileName, mimeType)
+                    infoBanner = if (res.adbConnected) "Casting $fileName to TV!" else "Uploaded $fileName (${res.url})"
+                    return@launch
+                }
+                // Direct Phone -> TV Local Media Cast (No PC!)
+                val adbHost = directState.host ?: directTv.savedHost ?: effectiveHost
+                    ?: throw Exception("Connect to your TV first to cast media.")
+                if (!directAdb.state.value.connected) {
+                    val st = directAdb.connect(adbHost)
+                    if (!st.connected) throw Exception(st.error ?: "Connect TV ADB in Settings first to cast local files.")
+                }
+                val snap = TailscaleHelper.inspect(context)
+                val bindIp = if (TailscaleHelper.isTailscaleCgnatIp(adbHost)) {
+                    snap.tailscaleIp ?: throw Exception("Turn ON Tailscale on phone to cast to Tailscale TV IP.")
+                } else {
+                    snap.lanIp ?: snap.tailscaleIp ?: throw Exception("Connect to Wi-Fi to cast local media.")
+                }
+                val url = localCastServer.startForUri(uri, mimeType, bindIp)
+                directAdb.castMediaUrl(url, mimeType)
+                infoBanner = "Casting $fileName directly from your phone to TV!"
+            } catch (_: UnauthorizedException) {
+                showPinLoginDialog = true
+            } catch (e: Exception) {
+                errorBanner = e.message
+            } finally {
+                castBusy = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        directTv.startDiscovery()
+        refreshStatus()
+        if (pcOnline || !directTv.savedHost.isNullOrBlank()) {
+            refreshInstalledApps()
+        }
+        if (OtaUpdater.savedRepo(context).isNotBlank()) {
+            scope.launch {
+                runCatching { OtaUpdater.checkLatestRelease(context) }
+                    .onSuccess { rel -> otaInfo = rel }
+            }
+        }
+        while (true) {
+            delay(3500)
+            refreshStatus()
+            if (currentTab == NavTab.Settings) refreshDetails()
+        }
+    }
+
+    fun runTvAction(pcBlock: suspend () -> Unit, directBlock: suspend () -> Unit) {
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (demoMode && effectiveTvState != "connected") {
+            errorBanner = null
+            return
+        }
+        scope.launch {
+            try {
+                if (useDirect) {
+                    directBlock()
+                } else {
+                    pcBlock()
+                }
+                errorBanner = null
+            } catch (_: UnauthorizedException) {
+                showPinLoginDialog = true
+            } catch (e: Exception) {
+                // If PC command failed because PC went offline, automatically fall back to Direct TV!
+                if (!useDirect) {
+                    try {
+                        pcOnline = false
+                        directBlock()
+                        errorBanner = null
+                        return@launch
+                    } catch (directErr: Exception) {
+                        errorBanner = directErr.message
+                        if (directTv.state.value.state != "connected") showConnectDialog = true
+                        return@launch
+                    }
+                }
+                errorBanner = e.message
+                if (directTv.state.value.state == "disconnected") showConnectDialog = true
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = ExpressiveColors.Bg,
+        bottomBar = {
+            NavigationBar(
+                containerColor = ExpressiveColors.Panel,
+                tonalElevation = 0.dp,
+                modifier = Modifier.border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)),
+            ) {
+                NavTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentTab = tab
+                            if (tab == NavTab.Settings) scope.launch { refreshDetails() }
+                            if (tab == NavTab.Apps && installedApps.isEmpty() && pcOnline) {
+                                scope.launch { refreshInstalledApps() }
+                            }
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = ExpressiveColors.Teal,
+                            selectedTextColor = ExpressiveColors.Teal,
+                            indicatorColor = ExpressiveColors.Panel2,
+                            unselectedIconColor = ExpressiveColors.Muted,
+                            unselectedTextColor = ExpressiveColors.Muted,
+                        ),
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label, maxLines = 1, fontSize = 11.sp) },
+                    )
+                }
+            }
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            HeroStatusCard(
+                tvName = if (demoMode && effectiveTvState != "connected") "Remok Demo TV" else effectiveTvName,
+                tvState = if (isSearching) "searching" else effectiveTvState,
+                tvHost = effectiveHost,
+                isOn = if (demoMode && effectiveTvState != "connected") true else effectiveIsOn,
+                appName = if (demoMode && effectiveTvState != "connected") "YouTube (Demo)" else effectiveAppName,
+                volLevel = effectiveVol,
+                muted = effectiveMuted,
+                pcOnline = pcOnline,
+                useDirect = useDirect,
+                demoMode = demoMode,
+                onDemoToggle = { demoMode = !demoMode },
+                onConnectClick = { showConnectDialog = true },
+                onModeToggle = {
+                    controlMode = if (controlMode == ControlMode.AUTO) ControlMode.DIRECT else ControlMode.AUTO
+                    if (controlMode == ControlMode.DIRECT) {
+                        scope.launch { directTv.connectIfSaved() }
+                    }
+                },
+                onOpenKeyboard = { showSmartKbdDialog = true },
+                onServerClick = { showServerDialog = true },
+            )
+
+            AnimatedVisibility(visible = errorBanner != null) {
+                errorBanner?.let { msg ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                msg,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { errorBanner = null }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = infoBanner != null) {
+                infoBanner?.let { msg ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                msg,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { infoBanner = null }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = otaInfo?.updateAvailable == true && !otaDismissed) {
+                otaInfo?.let { rel ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = ExpressiveColors.Panel2),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .border(1.dp, ExpressiveColors.Teal.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                            .clickable { showOtaDialog = true },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Update Available: ${rel.versionTag}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = ExpressiveColors.Text)
+                                Text("Tap to view release notes & install update", fontSize = 11.sp, color = ExpressiveColors.Muted)
+                            }
+                            FilledTonalButton(
+                                onClick = { showOtaDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) { Text("Update", fontSize = 11.sp) }
+                            IconButton(onClick = { otaDismissed = true }, modifier = Modifier.size(26.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            when (currentTab) {
+                NavTab.Remote -> RemoteScreen(
+                    subTab = remoteSubTab,
+                    onSubTabChange = { newSub ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        remoteSubTab = newSub
+                    },
+                    tvState = if (isSearching) "searching" else effectiveTvState,
+                    demoMode = demoMode,
+                    currentAppName = if (demoMode && effectiveTvState != "connected") "Demo Movie" else effectiveAppName,
+                    pinnedApps = pinnedApps,
+                    onTogglePin = { name, target ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val exists = pinnedApps.any { it.target == target }
+                        val updated = if (exists) {
+                            pinnedApps.filterNot { it.target == target }
+                        } else {
+                            pinnedApps + PinnedApp(name, target)
+                        }
+                        pinnedApps = updated
+                        savePinnedApps(context, updated)
+                    },
+                    onOpenAppsTab = { currentTab = NavTab.Apps },
+                    onOpenChatTab = { currentTab = NavTab.Chat },
+                    onOpenKeyboard = { showSmartKbdDialog = true },
+                    onPickCastFile = { mediaPicker.launch("*/*") },
+                    onKey = { code -> runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
+                    onLaunch = { tgt ->
+                        recordLocalHistory(context, tgt)
+                        runTvAction(
+                            { api.launchApp(tgt) },
+                            {
+                                if ("://" !in tgt && directAdb.state.value.connected) {
+                                    if (!directAdb.launchPackage(tgt)) directTv.launchApp(tgt)
+                                } else {
+                                    directTv.launchApp(tgt)
+                                }
+                            },
+                        )
+                    },
+                    onOpenHdmi = { showHdmiDialog = true },
+                )
+
+                NavTab.Apps -> AppsAndCastScreen(
+                    pinnedApps = pinnedApps,
+                    onTogglePin = { name, target ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val exists = pinnedApps.any { it.target == target }
+                        val updated = if (exists) pinnedApps.filterNot { it.target == target } else pinnedApps + PinnedApp(name, target)
+                        pinnedApps = updated
+                        savePinnedApps(context, updated)
+                    },
+                    installedApps = installedApps,
+                    installedAppsAdbConnected = installedAppsAdbConnected,
+                    installedAppsLoading = installedAppsLoading,
+                    installedAppsError = installedAppsError,
+                    castBusy = castBusy,
+                    onRefreshInstalledApps = { scope.launch { refreshInstalledApps() } },
+                    onPickCastFile = { mediaPicker.launch("*/*") },
+                    onLaunch = { tgt ->
+                        recordLocalHistory(context, tgt)
+                        runTvAction(
+                            { api.launchApp(tgt) },
+                            {
+                                if ("://" !in tgt && directAdb.state.value.connected) {
+                                    if (!directAdb.launchPackage(tgt)) directTv.launchApp(tgt)
+                                } else {
+                                    directTv.launchApp(tgt)
+                                }
+                            },
+                        )
+                    },
+                )
+
+                NavTab.Chat -> ChatScreen(
+                    messages = chatMessages,
+                    onSend = { prompt ->
+                        chatMessages.add(ChatBubble(isUser = true, text = prompt))
+                        scope.launch {
+                            if ((!useDirect || demoMode) && pcOnline) {
+                                try {
+                                    val res = api.sendChat(prompt, demoMode = demoMode)
+                                    chatMessages.add(
+                                        ChatBubble(
+                                            isUser = false,
+                                            text = res.reply,
+                                            pendingPcAction = res.pendingPcAction,
+                                            pendingPcLabel = res.pendingPcLabel,
+                                            steps = res.steps,
+                                            suggestions = res.suggestions,
+                                        )
+                                    )
+                                    if (!demoMode) refreshStatus()
+                                    return@launch
+                                } catch (_: UnauthorizedException) {
+                                    showPinLoginDialog = true
+                                    return@launch
+                                } catch (_: Exception) {
+                                    pcOnline = false
+                                }
+                            }
+                            try {
+                                val res = LocalChatEngine.handle(prompt, directTv, installedApps, demoMode = demoMode, directAdb = directAdb)
+                                chatMessages.add(
+                                    ChatBubble(
+                                        isUser = false,
+                                        text = res.reply,
+                                        steps = res.steps,
+                                        suggestions = res.suggestions,
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                chatMessages.add(ChatBubble(isUser = false, text = "Error: ${e.message}"))
+                                if (!demoMode && directTv.state.value.state == "disconnected") showConnectDialog = true
+                            }
+                        }
+                    },
+                    onConfirmPcAction = { action ->
+                        scope.launch {
+                            try {
+                                val msg = api.pcPower(action, 30)
+                                chatMessages.add(ChatBubble(isUser = false, text = msg))
+                                refreshStatus()
+                            } catch (e: Exception) {
+                                chatMessages.add(ChatBubble(isUser = false, text = "Error: ${e.message}"))
+                            }
+                        }
+                    },
+                )
+
+                NavTab.Settings -> Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    TvDetailsSection(
+                        pcOnline = pcOnline,
+                        useDirect = useDirect,
+                        directState = directState,
+                        directAdbConnected = directAdbState.connected,
+                        details = tvDetails,
+                        onRefresh = { scope.launch { refreshDetails() } },
+                        onToggleAdb = {
+                            scope.launch {
+                                try {
+                                    if (!useDirect && pcOnline) {
+                                        if (tvDetails?.adbConnected == true) api.disconnectTvAdb() else api.connectTvAdb()
+                                    } else {
+                                        if (directAdb.state.value.connected) {
+                                            directAdb.disconnect()
+                                        } else {
+                                            val h = directState.host
+                                                ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+                                                ?: directTv.savedHost
+                                                ?: effectiveHost
+                                            if (h.isNullOrBlank()) {
+                                                errorBanner = "Connect to your TV first (tap the TV bar at top)."
+                                            } else {
+                                                val st = directAdb.connect(h)
+                                                if (!st.connected && st.error != null) errorBanner = st.error
+                                                else infoBanner = "Direct ADB connected to $h:5555 (No PC needed!)"
+                                            }
+                                        }
+                                    }
+                                    refreshDetails()
+                                    if (pcOnline) refreshStatus()
+                                } catch (e: Exception) {
+                                    errorBanner = e.message
+                                }
+                            }
+                        },
+                        onStopApp = { pkg ->
+                            scope.launch {
+                                try {
+                                    if (!useDirect && pcOnline) api.stopBackgroundApp(pkg) else directAdb.forceStop(pkg)
+                                    refreshDetails()
+                                } catch (e: Exception) {
+                                    errorBanner = e.message
+                                }
+                            }
+                        },
+                        onClearRam = {
+                            scope.launch {
+                                try {
+                                    val count = if (!useDirect && pcOnline) {
+                                        api.clearBackgroundApps()
+                                    } else {
+                                        directAdb.clearBackgroundApps(directState.currentApp)
+                                    }
+                                    infoBanner = "Stopped $count background app(s) on your TV."
+                                    refreshDetails()
+                                } catch (e: Exception) {
+                                    errorBanner = e.message
+                                }
+                            }
+                        },
+                        onLaunch = { tgt -> runTvAction({ api.launchApp(tgt) }, { directTv.launchApp(tgt) }) },
+                    )
+                    TailscaleCard(
+                        netSnap = netSnap,
+                        savedTailscaleTvIp = api.tailscaleTvIp.orEmpty(),
+                        onSaveTailscaleTvIp = { ip ->
+                            api.tailscaleTvIp = ip
+                            infoBanner = if (ip.isBlank()) "Cleared Tailscale TV IP." else "Saved TV Tailscale IP: $ip"
+                        },
+                        onConnectTailscaleTv = { ip ->
+                            scope.launch {
+                                try {
+                                    api.tailscaleTvIp = ip
+                                    directTv.connectOrPair(ip, "TV (Tailscale)")
+                                    val st = directAdb.connect(ip)
+                                    if (st.connected) infoBanner = "Connected via Tailscale to $ip!"
+                                    refreshDetails()
+                                } catch (e: Exception) {
+                                    errorBanner = e.message
+                                }
+                            }
+                        },
+                        onOpenTailscale = {
+                            if (!TailscaleHelper.openTailscaleApp(context)) {
+                                errorBanner = "Install Tailscale from Google Play Store for remote access outside Wi-Fi."
+                            }
+                        },
+                    )
+                    AppUpdatesSection(
+                        currentVersion = OtaUpdater.currentVersionName(context),
+                        repoInput = otaRepoInput,
+                        onRepoChange = { otaRepoInput = it },
+                        onSaveRepo = {
+                            OtaUpdater.saveRepo(context, otaRepoInput)
+                            infoBanner = if (otaRepoInput.isBlank()) "Cleared GitHub update repository." else "Saved OTA repo: ${otaRepoInput.trim()}"
+                        },
+                        checking = otaChecking,
+                        otaInfo = otaInfo,
+                        onCheckUpdates = {
+                            scope.launch {
+                                otaChecking = true
+                                try {
+                                    OtaUpdater.saveRepo(context, otaRepoInput)
+                                    val rel = OtaUpdater.checkLatestRelease(context, otaRepoInput)
+                                    otaInfo = rel
+                                    otaDismissed = false
+                                    if (rel.updateAvailable) {
+                                        showOtaDialog = true
+                                    } else {
+                                        infoBanner = "You're on the latest version (v${OtaUpdater.currentVersionName(context)})."
+                                    }
+                                } catch (e: Exception) {
+                                    errorBanner = "Update check failed: ${e.message}"
+                                } finally {
+                                    otaChecking = false
+                                }
+                            }
+                        },
+                        onOpenUpdateDialog = { showOtaDialog = true },
+                    )
+                    if (showPcSection || api.serverUrl.isNotBlank() || pcOnline) {
+                        PcAndLinkSection(
+                            pcOnline = pcOnline,
+                            status = pcStatus,
+                            serverUrl = api.serverUrl,
+                            onPcPower = { action, title ->
+                                if (action == "cancel") {
+                                    scope.launch {
+                                        try {
+                                            infoBanner = api.pcPower("cancel")
+                                            refreshStatus()
+                                        } catch (e: Exception) {
+                                            errorBanner = e.message
+                                        }
+                                    }
+                                } else {
+                                    pendingPcConfirm = action to title
+                                }
+                            },
+                            onSavePin = { pin, reqLan ->
+                                scope.launch {
+                                    try {
+                                        api.setPin(pin, reqLan)
+                                        infoBanner = "Access PIN saved!"
+                                        refreshStatus()
+                                    } catch (e: Exception) {
+                                        errorBanner = e.message
+                                    }
+                                }
+                            },
+                            onToggleTunnel = {
+                                scope.launch {
+                                    try {
+                                        if (pcStatus?.tunnelStatus == "running") {
+                                            api.stopTunnel()
+                                            infoBanner = "Anywhere tunnel stopped."
+                                        } else {
+                                            val url = api.startTunnel()
+                                            if (!url.isNullOrBlank()) api.anywhereUrl = url
+                                            infoBanner = if (url != null) "Online URL ready for TV & RAM: $url" else "Tunnel started."
+                                        }
+                                        refreshStatus()
+                                    } catch (e: Exception) {
+                                        errorBanner = e.message
+                                    }
+                                }
+                            },
+                            onUseAnywhereUrl = { url ->
+                                api.serverUrl = url
+                                infoBanner = "Using Anywhere Tunnel: $url"
+                                scope.launch { refreshStatus(); refreshDetails() }
+                            },
+                            onOpenServerSettings = { showServerDialog = true },
+                        )
+                    } else {
+                        FilledTonalButton(
+                            onClick = { showPcSection = true },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Advanced: Connect Optional PC Bridge Server") }
+                    }
+                }
+            }
+        }
+    }
+
+    // Connect / Pair Dialog (works in BOTH Direct TV mode & PC Mode)
+    if (showConnectDialog) {
+        ConnectTvDialog(
+            useDirect = useDirect,
+            tvState = effectiveTvState,
+            discovered = effectiveDiscovered,
+            savedHost = directTv.savedHost,
+            savedName = directTv.savedName,
+            savedTailscaleIp = api.tailscaleTvIp,
+            lastError = if (useDirect) directState.lastError else pcStatus?.lastError,
+            onDismiss = { showConnectDialog = false },
+            onScan = {
+                isSearching = true
+                directTv.startDiscovery()
+                scope.launch {
+                    try {
+                        if (pcOnline) pcStatus = api.discover()
+                    } catch (_: Exception) {} finally {
+                        delay(1500)
+                        isSearching = false
+                    }
+                }
+            },
+            onConnect = { host, name ->
+                scope.launch {
+                    try {
+                        if (useDirect) {
+                            directTv.connectOrPair(host, name)
+                            if (directTv.state.value.state == "connected") showConnectDialog = false
+                        } else {
+                            pcStatus = api.connectTv(host, name)
+                            if (pcStatus?.state == "connected") showConnectDialog = false
+                        }
+                    } catch (e: Exception) {
+                        errorBanner = e.message
+                    }
+                }
+            },
+            onPair = { pin ->
+                scope.launch {
+                    try {
+                        if (useDirect) {
+                            directTv.finishPairing(pin)
+                            if (directTv.state.value.state == "connected") showConnectDialog = false
+                        } else {
+                            pcStatus = api.pairTv(pin)
+                            if (pcStatus?.state == "connected") showConnectDialog = false
+                        }
+                    } catch (e: Exception) {
+                        errorBanner = e.message
+                    }
+                }
+            },
+            onDisconnect = {
+                if (useDirect) directTv.disconnect()
+                else scope.launch { pcStatus = api.disconnectTv() }
+            },
+        )
+    }
+
+    if (showHdmiDialog) {
+        AlertDialog(
+            onDismissRequest = { showHdmiDialog = false },
+            title = { Text("Switch TV Input") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "Input Menu" to "KEYCODE_TV_INPUT",
+                        "HDMI 1" to "KEYCODE_TV_INPUT_HDMI_1",
+                        "HDMI 2" to "KEYCODE_TV_INPUT_HDMI_2",
+                        "HDMI 3" to "KEYCODE_TV_INPUT_HDMI_3",
+                        "HDMI 4" to "KEYCODE_TV_INPUT_HDMI_4",
+                        "Live TV" to "KEYCODE_TV",
+                    ).forEach { (label, code) ->
+                        FilledTonalButton(
+                            onClick = {
+                                runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) })
+                                showHdmiDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                        ) { Text(label) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showHdmiDialog = false }) { Text("Close") } },
+        )
+    }
+
+    if (showNumpadDialog) {
+        AlertDialog(
+            onDismissRequest = { showNumpadDialog = false },
+            title = { Text("Number Pad") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        listOf("1" to "KEYCODE_1", "2" to "KEYCODE_2", "3" to "KEYCODE_3"),
+                        listOf("4" to "KEYCODE_4", "5" to "KEYCODE_5", "6" to "KEYCODE_6"),
+                        listOf("7" to "KEYCODE_7", "8" to "KEYCODE_8", "9" to "KEYCODE_9"),
+                        listOf("LAST" to "KEYCODE_LAST_CHANNEL", "0" to "KEYCODE_0", "GUIDE" to "KEYCODE_GUIDE"),
+                    ).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            row.forEach { (label, code) ->
+                                FilledTonalButton(
+                                    onClick = { runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(14.dp),
+                                ) { Text(label, maxLines = 1) }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showNumpadDialog = false }) { Text("Done") } },
+        )
+    }
+
+    if (showSmartKbdDialog) {
+        var modalTxt by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSmartKbdDialog = false },
+            title = { Text("Smart Keyboard") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = modalTxt,
+                        onValueChange = { modalTxt = it },
+                        placeholder = { Text("Type text or search for TV...") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = {
+                            if (modalTxt.isNotBlank()) {
+                                val t = modalTxt
+                                modalTxt = ""
+                                runTvAction({ api.sendText(t) }, { directTv.sendText(t) })
+                            }
+                        }),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(
+                            onClick = { runTvAction({ api.sendKey("KEYCODE_DEL") }, { directTv.sendKey("KEYCODE_DEL") }) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("⌫ Del", fontSize = 12.sp) }
+                        FilledTonalButton(
+                            onClick = { runTvAction({ api.sendKey("KEYCODE_SEARCH") }, { directTv.sendKey("KEYCODE_SEARCH") }) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("🔍 Search", fontSize = 12.sp) }
+                        FilledTonalButton(
+                            onClick = { runTvAction({ api.sendKey("KEYCODE_ENTER") }, { directTv.sendKey("KEYCODE_ENTER") }) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("↵ Enter", fontSize = 12.sp) }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (modalTxt.isNotBlank()) {
+                        val t = modalTxt
+                        modalTxt = ""
+                        runTvAction({ api.sendText(t) }, { directTv.sendText(t) })
+                    }
+                    showSmartKbdDialog = false
+                }) { Text("Send") }
+            },
+            dismissButton = { TextButton(onClick = { showSmartKbdDialog = false }) { Text("Close") } },
+        )
+    }
+
+    if (showOtaDialog && otaInfo != null) {
+        OtaUpdateDialog(
+            currentVersion = OtaUpdater.currentVersionName(context),
+            release = otaInfo!!,
+            downloading = otaDownloading,
+            progress = otaProgress,
+            onDismiss = { if (!otaDownloading) showOtaDialog = false },
+            onDownloadAndInstall = {
+                val url = otaInfo?.apkDownloadUrl
+                if (url == null) {
+                    uriHandler.openUri(otaInfo?.htmlUrl ?: return@OtaUpdateDialog)
+                    showOtaDialog = false
+                    return@OtaUpdateDialog
+                }
+                scope.launch {
+                    otaDownloading = true
+                    otaProgress = 0f
+                    try {
+                        val launched = OtaUpdater.downloadAndInstallApk(context, url) { p ->
+                            otaProgress = p
+                        }
+                        if (!launched) {
+                            infoBanner = "Enable 'Allow from this source' in Android Settings, then tap Update again."
+                        } else {
+                            showOtaDialog = false
+                        }
+                    } catch (e: Exception) {
+                        errorBanner = "Update download failed: ${e.message}"
+                    } finally {
+                        otaDownloading = false
+                    }
+                }
+            },
+            onOpenBrowser = {
+                otaInfo?.htmlUrl?.let { uriHandler.openUri(it) }
+            },
+        )
+    }
+
+    if (showServerDialog) {
+        var urlInput by remember { mutableStateOf(api.serverUrl) }
+        AlertDialog(
+            onDismissRequest = { showServerDialog = false },
+            title = { Text("Optional PC Bridge URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Leave empty for Android-Only Direct TV mode (no PC required). Only needed if you want to shut down your PC remotely.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        singleLine = true,
+                        placeholder = { Text("http://<PC-IP>:8765 or https://...") },
+                        label = { Text("Server URL") },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FilledTonalButton(
+                        onClick = { urlInput = "" },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Clear (Android-Only Direct Mode)") }
+                    api.anywhereUrl?.let { tun ->
+                        FilledTonalButton(
+                            onClick = { urlInput = tun },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Use Anywhere Tunnel ($tun)", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    api.serverUrl = urlInput
+                    showServerDialog = false
+                    scope.launch { refreshStatus() }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showServerDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    if (showPinLoginDialog) {
+        var pinInput by remember { mutableStateOf("") }
+        var pinErr by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Unlock PC Remote") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter your Access PIN to unlock PC & remote controls.")
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        label = { Text("Access PIN") },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    pinErr?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch {
+                        try {
+                            if (api.login(pinInput)) {
+                                showPinLoginDialog = false
+                                pinErr = null
+                                refreshStatus()
+                            } else {
+                                pinErr = "Invalid PIN"
+                            }
+                        } catch (e: Exception) {
+                            pinErr = e.message
+                        }
+                    }
+                }) { Text("Unlock") }
+            },
+        )
+    }
+
+    pendingPcConfirm?.let { (action, title) ->
+        AlertDialog(
+            onDismissRequest = { pendingPcConfirm = null },
+            title = { Text(title) },
+            text = { Text("Are you sure you want to send '$action' to your PC?") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Coral),
+                    onClick = {
+                        pendingPcConfirm = null
+                        scope.launch {
+                            try {
+                                infoBanner = api.pcPower(action, 30)
+                                refreshStatus()
+                            } catch (e: Exception) {
+                                errorBanner = e.message
+                            }
+                        }
+                    },
+                ) { Text("Confirm") }
+            },
+            dismissButton = { TextButton(onClick = { pendingPcConfirm = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun HeroStatusCard(
+    tvName: String,
+    tvState: String,
+    tvHost: String?,
+    isOn: Boolean?,
+    appName: String?,
+    volLevel: Int?,
+    muted: Boolean?,
+    pcOnline: Boolean,
+    useDirect: Boolean,
+    demoMode: Boolean,
+    onDemoToggle: () -> Unit,
+    onConnectClick: () -> Unit,
+    onModeToggle: () -> Unit,
+    onOpenKeyboard: () -> Unit,
+    onServerClick: () -> Unit,
+) {
+    val isConnected = tvState == "connected"
+    val hr = remember { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
+    val greeting = when {
+        hr < 12 -> "Good morning"
+        hr < 17 -> "Good afternoon"
+        else -> "Good evening"
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        // Compact NOX Header Row: [◉ NOX] ... [Demo] [Direct/PC] [Wifi]
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ExpressiveColors.Teal),
+                ) {
+                    Text("◉", color = ExpressiveColors.TealTextOn, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                }
+                Column {
+                    Text("Remok", color = ExpressiveColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp, letterSpacing = 1.sp)
+                    Text(greeting, color = ExpressiveColors.Muted, fontSize = 11.sp)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (demoMode) "Demo: ON" else "Demo",
+                    color = if (demoMode) ExpressiveColors.Orange else ExpressiveColors.Text,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (demoMode) ExpressiveColors.PowerBg else Color(0x14FFFFFF))
+                        .border(1.dp, if (demoMode) ExpressiveColors.Orange else ExpressiveColors.Stroke, CircleShape)
+                        .clickable { onDemoToggle() }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                )
+                Text(
+                    text = if (useDirect) "Direct" else "PC+TV",
+                    color = ExpressiveColors.Teal,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0xFF35433D))
+                        .clickable { onModeToggle() }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                )
+                IconButton(
+                    onClick = onServerClick,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x14FFFFFF))
+                        .border(1.dp, ExpressiveColors.Stroke, CircleShape),
+                ) {
+                    Icon(Icons.Rounded.Wifi, contentDescription = "Server URL", tint = ExpressiveColors.Text, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+
+        // Slim Device Connection Pill Card
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(13.dp))
+                .background(Color(0x12FFFFFF))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
+                .clickable { onConnectClick() }
+                .padding(horizontal = 11.dp, vertical = 8.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Color(0xFF25332E)),
+            ) {
+                Icon(Icons.Rounded.Tv, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(16.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    tvName,
+                    color = ExpressiveColors.Text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val statusText = when {
+                    demoMode && !isConnected -> "● Demo Mode • Previewing UI"
+                    tvState == "connected" -> "● Connected${if (!tvHost.isNullOrBlank()) " • $tvHost" else ""}"
+                    tvState == "searching" -> "● Searching Wi-Fi..."
+                    tvState == "pairing" -> "● Enter PIN shown on TV"
+                    tvState == "connecting" -> "● Connecting..."
+                    else -> "● Disconnected • Tap to connect"
+                }
+                val statusColor = when {
+                    tvState == "connected" -> ExpressiveColors.Cyan
+                    demoMode || tvState == "searching" || tvState == "connecting" || tvState == "pairing" -> ExpressiveColors.Orange
+                    else -> Color(0xFFFF6B6B)
+                }
+                Text(statusText, color = statusColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            }
+            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Switch TV", tint = ExpressiveColors.Muted)
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(text: String) {
+    Text(
+        text = text,
+        color = Color.White,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.16f))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun ExpressiveIconButton(
+    icon: ImageVector,
+    label: String,
+    containerColor: Color,
+    contentColor: Color = Color.White,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.92f else 1f, animationSpec = spring(), label = "btnScale")
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .scale(scale)
+            .height(64.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(containerColor)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(6.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = contentColor, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(label, color = contentColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun RemoteScreen(
+    subTab: RemoteSubTab,
+    onSubTabChange: (RemoteSubTab) -> Unit,
+    tvState: String,
+    demoMode: Boolean,
+    currentAppName: String?,
+    pinnedApps: List<PinnedApp>,
+    onTogglePin: (String, String) -> Unit,
+    onOpenAppsTab: () -> Unit,
+    onOpenChatTab: () -> Unit,
+    onOpenKeyboard: () -> Unit,
+    onPickCastFile: () -> Unit,
+    onKey: (String) -> Unit,
+    onLaunch: (String) -> Unit,
+    onOpenHdmi: () -> Unit,
+) {
+    val isLiveOrDemo = (tvState == "connected") || demoMode
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // PANEL 1: EXACT NOX REMOTE CONTROL CARD (#191E1D -> #171C1B)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF1B211F), ExpressiveColors.PanelDark)))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Remote control", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                val readyColor = when {
+                    tvState == "connected" -> ExpressiveColors.Teal
+                    demoMode -> ExpressiveColors.Orange
+                    else -> Color(0xFFFF6B6B)
+                }
+                val readyText = when {
+                    tvState == "connected" -> "Ready"
+                    demoMode -> "Demo Mode"
+                    else -> "Disconnected"
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(readyColor))
+                    Text(readyText, color = readyColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // Top Bar: [⊞ Input] [⚙ Setup] ... [⏻ Power]
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NoxTopPill(Icons.Rounded.Tv, "Input") { onOpenHdmi() }
+                    NoxTopPill(Icons.Rounded.Settings, "Setup") { onKey("KEYCODE_SETTINGS") }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = 48.dp, height = 42.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(ExpressiveColors.PowerBg)
+                        .border(1.dp, ExpressiveColors.PowerStroke, RoundedCornerShape(13.dp))
+                        .clickable { onKey("KEYCODE_POWER") },
+                ) {
+                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "Power", tint = ExpressiveColors.Orange, modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // BIGGER NOX Pad Row: [VOLUME +/-]   [RESPONSIVE MAX-WIDTH DIAL]   [CHANNEL +/-]
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                NoxAxisColumn(
+                    label = "VOLUME",
+                    accent = ExpressiveColors.Teal,
+                    onUp = { onKey("KEYCODE_VOLUME_UP") },
+                    onDown = { onKey("KEYCODE_VOLUME_DOWN") },
+                )
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .widthIn(max = 246.dp)
+                        .aspectRatio(1f)
+                        .clip(CircleShape)
+                        .background(Brush.radialGradient(listOf(ExpressiveColors.DialTop, ExpressiveColors.DialBottom)))
+                        .border(1.dp, ExpressiveColors.DialStroke, CircleShape),
+                ) {
+                    when (subTab) {
+                        RemoteSubTab.Dpad -> {
+                            IconButton(
+                                onClick = { onKey("KEYCODE_DPAD_UP") },
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).size(60.dp),
+                            ) { Icon(Icons.Rounded.KeyboardArrowUp, "Up", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+
+                            IconButton(
+                                onClick = { onKey("KEYCODE_DPAD_DOWN") },
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp).size(60.dp),
+                            ) { Icon(Icons.Rounded.KeyboardArrowDown, "Down", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+
+                            IconButton(
+                                onClick = { onKey("KEYCODE_DPAD_LEFT") },
+                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp).size(60.dp),
+                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+
+                            IconButton(
+                                onClick = { onKey("KEYCODE_DPAD_RIGHT") },
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).size(60.dp),
+                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(86.dp)
+                                    .clip(CircleShape)
+                                    .background(Brush.linearGradient(listOf(ExpressiveColors.TealLight, ExpressiveColors.TealDeep)))
+                                    .clickable { onKey("KEYCODE_DPAD_CENTER") },
+                            ) {
+                                Text("OK", color = ExpressiveColors.TealTextOn, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            }
+                        }
+
+                        RemoteSubTab.Numpad -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(24.dp).fillMaxSize(),
+                            ) {
+                                listOf(
+                                    listOf("1" to "KEYCODE_1", "2" to "KEYCODE_2", "3" to "KEYCODE_3"),
+                                    listOf("4" to "KEYCODE_4", "5" to "KEYCODE_5", "6" to "KEYCODE_6"),
+                                    listOf("7" to "KEYCODE_7", "8" to "KEYCODE_8", "9" to "KEYCODE_9"),
+                                    listOf("⌫" to "KEYCODE_DEL", "0" to "KEYCODE_0", "↵" to "KEYCODE_ENTER"),
+                                ).forEach { row ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                        row.forEach { (lbl, code) ->
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0xFF303A34))
+                                                    .border(1.dp, Color(0xFF465149), RoundedCornerShape(10.dp))
+                                                    .clickable { onKey(code) },
+                                            ) {
+                                                Text(lbl, color = ExpressiveColors.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        RemoteSubTab.Touchpad -> {
+                            var dragX by remember { mutableFloatStateOf(0f) }
+                            var dragY by remember { mutableFloatStateOf(0f) }
+                            var fired by remember { mutableStateOf(false) }
+
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(14.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF202A26))
+                                    .border(1.dp, ExpressiveColors.Cyan, CircleShape)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onTap = { onKey("KEYCODE_DPAD_CENTER") },
+                                            onDoubleTap = { onKey("KEYCODE_BACK") },
+                                        )
+                                    }
+                                    .pointerInput(Unit) {
+                                        detectDragGestures(
+                                            onDragStart = { dragX = 0f; dragY = 0f; fired = false },
+                                            onDrag = { change, amount ->
+                                                change.consume()
+                                                if (fired) return@detectDragGestures
+                                                dragX += amount.x; dragY += amount.y
+                                                if (abs(dragX) > 48f || abs(dragY) > 48f) {
+                                                    fired = true
+                                                    if (abs(dragX) > abs(dragY)) {
+                                                        onKey(if (dragX > 0f) "KEYCODE_DPAD_RIGHT" else "KEYCODE_DPAD_LEFT")
+                                                    } else {
+                                                        onKey(if (dragY > 0f) "KEYCODE_DPAD_DOWN" else "KEYCODE_DPAD_UP")
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    },
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(Icons.Rounded.TouchApp, null, tint = ExpressiveColors.Cyan, modifier = Modifier.size(28.dp))
+                                    Spacer(Modifier.height(4.dp))
+                                    Text("Magic Touchpad", color = ExpressiveColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("Swipe • Tap OK\n2x Tap Back", color = ExpressiveColors.Muted, fontSize = 10.sp)
+                                }
+                            }
+                        }
+
+                        RemoteSubTab.More -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(26.dp).fillMaxSize(),
+                            ) {
+                                listOf(
+                                    listOf("Home" to "KEYCODE_HOME", "Back" to "KEYCODE_BACK"),
+                                    listOf("Guide" to "KEYCODE_GUIDE", "Info" to "KEYCODE_INFO"),
+                                    listOf("Apps" to "KEYCODE_ALL_APPS", "Setup" to "KEYCODE_SETTINGS"),
+                                ).forEach { row ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                        row.forEach { (lbl, code) ->
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(Color(0xFF303A34))
+                                                    .border(1.dp, Color(0xFF465149), RoundedCornerShape(11.dp))
+                                                    .clickable { onKey(code) },
+                                            ) {
+                                                Text(lbl, color = ExpressiveColors.Text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                NoxAxisColumn(
+                    label = "CHANNEL",
+                    accent = ExpressiveColors.Orange,
+                    onUp = { onKey("KEYCODE_CHANNEL_UP") },
+                    onDown = { onKey("KEYCODE_CHANNEL_DOWN") },
+                )
+            }
+
+            // THUMB-ZONE ERGONOMIC NAVIGATION ROW right below D-Pad
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                NoxThumbNavBtn(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    label = "Back",
+                    highlighted = false,
+                    modifier = Modifier.weight(1f),
+                ) { onKey("KEYCODE_BACK") }
+                NoxThumbNavBtn(
+                    icon = Icons.Rounded.Home,
+                    label = "Home",
+                    highlighted = true,
+                    modifier = Modifier.weight(1f),
+                ) { onKey("KEYCODE_HOME") }
+                NoxThumbNavBtn(
+                    icon = Icons.Rounded.Menu,
+                    label = "Menu",
+                    highlighted = false,
+                    modifier = Modifier.weight(1f),
+                ) { onKey("KEYCODE_MENU") }
+            }
+
+            // BIGGER 5-Button Transport Row: [⏮] [▶ Highlighted] [⏹] [⏭] [🔇]
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                listOf(
+                    Icons.Rounded.SkipPrevious to "KEYCODE_MEDIA_PREVIOUS",
+                    Icons.Rounded.PlayArrow to "KEYCODE_MEDIA_PLAY_PAUSE",
+                    Icons.Rounded.Stop to "KEYCODE_MEDIA_STOP",
+                    Icons.Rounded.SkipNext to "KEYCODE_MEDIA_NEXT",
+                    Icons.AutoMirrored.Rounded.VolumeOff to "KEYCODE_MUTE",
+                ).forEachIndexed { idx, (icon, code) ->
+                    val isPlay = idx == 1
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isPlay) ExpressiveColors.PlayBg else Color(0xFF232A27))
+                            .border(1.dp, if (isPlay) ExpressiveColors.PlayStroke else ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
+                            .clickable { onKey(code) },
+                    ) {
+                        Icon(icon, contentDescription = code, tint = if (isPlay) ExpressiveColors.Teal else Color(0xFFD4DDD5), modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+
+            // TV Color Dots Row
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(
+                    Color(0xFFEF4444) to "KEYCODE_PROG_RED",
+                    Color(0xFF22C55E) to "KEYCODE_PROG_GREEN",
+                    Color(0xFFEAB308) to "KEYCODE_PROG_YELLOW",
+                    Color(0xFF3B82F6) to "KEYCODE_PROG_BLUE",
+                ).forEach { (bg, code) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(12.dp)
+                            .clip(CircleShape)
+                            .background(bg)
+                            .clickable { onKey(code) },
+                    )
+                }
+            }
+
+            // Remote Footer Mode Bar (#A9F05D Active Pill)
+            HorizontalDivider(color = Color(0xFF303934))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                RemoteSubTab.entries.forEach { tab ->
+                    val active = subTab == tab
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) ExpressiveColors.Teal else Color.Transparent)
+                            .clickable { onSubTabChange(tab) },
+                    ) {
+                        Text(
+                            tab.label,
+                            color = if (active) ExpressiveColors.TealTextOn else Color(0xFFA2AEA5),
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+        }
+
+        // PANEL 2: EXACT NOX "Pick up where you left off" CARD
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF1B211F), ExpressiveColors.PanelDark)))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Pick up where you left off", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    "✦ Ask Remok AI",
+                    color = ExpressiveColors.Teal,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { onOpenChatTab() },
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Brush.linearGradient(listOf(ExpressiveColors.WatchStart, ExpressiveColors.WatchMid, ExpressiveColors.WatchEnd)))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    if (!currentAppName.isNullOrBlank()) "CURRENTLY OPEN · TV" else "RECENTLY USED · STREAMING",
+                    color = Color(0xFFD2E7D5),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp,
+                )
+                Text(
+                    currentAppName ?: "Make tonight a movie night.",
+                    color = ExpressiveColors.Text,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    if (!isLiveOrDemo) "Connect to your Sony TV or enable Demo Mode." else "Your installed TV apps & favorites are one tap away.",
+                    color = Color(0xFFC6D5C8),
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(ExpressiveColors.Teal)
+                        .clickable { onOpenAppsTab() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("OPEN ENTERTAINMENT", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // PANEL 3: EXACT NOX "Favorite apps" 4-COL GRID
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF1B211F), ExpressiveColors.PanelDark)))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Favorite apps", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    "Manage",
+                    color = ExpressiveColors.Teal,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { onOpenAppsTab() },
+                )
+            }
+            val baseFavs = listOf(
+                Triple("YouTube", "https://www.youtube.com", Color(0xFFFF5959)),
+                Triple("Netflix", "https://www.netflix.com", Color(0xFFFF6D82)),
+                Triple("Prime Video", "https://app.primevideo.com", Color(0xFF6AC9FF)),
+                Triple("Spotify", "https://open.spotify.com", Color(0xFFD2A2FF)),
+            ) + pinnedApps.map { Triple(it.name, it.target, ExpressiveColors.Teal) }
+            baseFavs.chunked(4).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    row.forEach { (name, target, glyphColor) ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(72.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ExpressiveColors.DialBottom)
+                                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
+                                .clickable { onLaunch(target) }
+                                .padding(horizontal = 4.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(27.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color(0xFF303934)),
+                            ) {
+                                Text(name.first().uppercase(), color = glyphColor, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            Text(name, color = Color(0xFFD1D8CF), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+
+        // PANEL 4: EXACT NOX "Quick tools" 3-COL GRID
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF1B211F), ExpressiveColors.PanelDark)))
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Quick tools", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("For your TV", color = ExpressiveColors.Muted, fontSize = 10.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(
+                    Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
+                    Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
+                    Triple(Icons.Rounded.AutoAwesome, "Remok AI", onOpenChatTab),
+                ).forEach { (icon, label, action) ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(ExpressiveColors.DialBottom)
+                            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
+                            .clickable { action() }
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                    ) {
+                        Icon(icon, contentDescription = label, tint = ExpressiveColors.Cyan, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.height(5.dp))
+                        Text(label, color = Color(0xFFD4DCD2), fontSize = 10.sp, maxLines = 1)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun NoxTopPill(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .height(42.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(Color(0xFF232A27))
+            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = Color(0xFFD6DDD5), modifier = Modifier.size(16.dp))
+        Text(label, color = ExpressiveColors.Muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun NoxThumbNavBtn(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .height(52.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (highlighted) Color(0xFF25332E) else Color(0xFF232A27))
+            .border(1.dp, if (highlighted) Color(0xFF3A5247) else ExpressiveColors.Stroke, RoundedCornerShape(16.dp))
+            .clickable { onClick() },
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (highlighted) ExpressiveColors.Teal else ExpressiveColors.Text,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            label,
+            color = if (highlighted) ExpressiveColors.Teal else ExpressiveColors.Text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun NoxAxisColumn(
+    label: String,
+    accent: Color,
+    onUp: () -> Unit,
+    onDown: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.width(56.dp),
+    ) {
+        Text(label, fontSize = 9.sp, letterSpacing = 1.sp, color = Color(0xFF89978E), fontWeight = FontWeight.Bold)
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(54.dp, 56.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF28302C), ExpressiveColors.DialBottom)))
+                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(17.dp))
+                .clickable { onUp() },
+        ) {
+            Text("＋", color = accent, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(54.dp, 56.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF28302C), ExpressiveColors.DialBottom)))
+                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(17.dp))
+                .clickable { onDown() },
+        ) {
+            Text("−", color = accent, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun AppsAndCastScreen(
+    pinnedApps: List<PinnedApp>,
+    onTogglePin: (String, String) -> Unit,
+    installedApps: List<InstalledTvApp>,
+    installedAppsAdbConnected: Boolean,
+    installedAppsLoading: Boolean,
+    installedAppsError: String?,
+    castBusy: Boolean,
+    onRefreshInstalledApps: () -> Unit,
+    onPickCastFile: () -> Unit,
+    onLaunch: (String) -> Unit,
+) {
+    var customTarget by remember { mutableStateOf("") }
+    var appQuery by remember { mutableStateOf("") }
+    var showAddPinDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth().border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Cast Photo / Video to TV", fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Icon(Icons.Rounded.Cast, contentDescription = null, tint = ExpressiveColors.Cyan)
+                }
+                Button(
+                    onClick = onPickCastFile,
+                    enabled = !castBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.CastConnected, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (castBusy) "Uploading & Casting..." else "Pick Photo / Video / Audio to Cast", fontWeight = FontWeight.Bold)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = customTarget,
+                        onValueChange = { customTarget = it },
+                        placeholder = { Text("Open URL or package name...") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (customTarget.isNotBlank()) {
+                                onLaunch(customTarget.trim())
+                                customTarget = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text("Open") }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth().border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Pinned Favorite Apps", fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    FilledTonalButton(onClick = { showAddPinDialog = true }, shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pin", fontSize = 12.sp)
+                    }
+                }
+                if (pinnedApps.isEmpty()) {
+                    Text("Tap ★ next to any installed TV app below to add it to your Favorite apps grid.", style = MaterialTheme.typography.bodySmall, color = ExpressiveColors.Muted)
+                } else {
+                    pinnedApps.chunked(2).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            row.forEach { fav ->
+                                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onLaunch(fav.target) }
+                                            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    ) {
+                                        Text(fav.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = { onTogglePin(fav.name, fav.target) }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Unpin", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth().border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("All Installed TV Apps", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            if (installedAppsAdbConnected) "${installedApps.size} apps installed on Sony TV"
+                            else (installedAppsError ?: "Refresh to load apps installed on your TV"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ExpressiveColors.Muted,
+                        )
+                    }
+                    IconButton(onClick = onRefreshInstalledApps) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh TV apps", tint = ExpressiveColors.Teal)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = appQuery,
+                    onValueChange = { appQuery = it },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    placeholder = { Text("Search installed TV apps...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (installedAppsLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp, color = ExpressiveColors.Teal)
+                        Text("Loading apps from Sony TV...", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    val filtered = installedApps.filter {
+                        appQuery.isBlank() ||
+                            it.name.contains(appQuery, ignoreCase = true) ||
+                            it.packageName.contains(appQuery, ignoreCase = true)
+                    }
+                    if (filtered.isEmpty()) {
+                        Text(
+                            if (installedApps.isEmpty()) "No apps loaded yet. Tap Refresh above while PC is online."
+                            else "No installed TV apps match \"$appQuery\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ExpressiveColors.Muted,
+                        )
+                    } else {
+                        filtered.forEach { app ->
+                            val isPinned = pinnedApps.any { it.target == app.packageName }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ExpressiveColors.Panel2)
+                                    .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(app.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        app.packageName + if (app.isUser) " • User" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ExpressiveColors.Muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                IconButton(onClick = { onTogglePin(app.name, app.packageName) }) {
+                                    Icon(
+                                        Icons.Rounded.Star,
+                                        contentDescription = "Pin",
+                                        tint = if (isPinned) ExpressiveColors.Teal else ExpressiveColors.Muted.copy(alpha = 0.45f),
+                                    )
+                                }
+                                Button(
+                                    onClick = { onLaunch(app.packageName) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) { Text("Open", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
+    if (showAddPinDialog) {
+        var pkgInput by remember { mutableStateOf("") }
+        var labelInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddPinDialog = false },
+            title = { Text("Pin Favorite TV App") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pkgInput,
+                        onValueChange = { pkgInput = it },
+                        label = { Text("Package Name or URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = labelInput,
+                        onValueChange = { labelInput = it },
+                        label = { Text("Button Label (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val t = pkgInput.trim()
+                    if (t.isNotEmpty()) {
+                        val n = labelInput.trim().ifEmpty { t.substringAfterLast('.') }
+                        onTogglePin(n, t)
+                    }
+                    showAddPinDialog = false
+                }) { Text("Pin") }
+            },
+            dismissButton = { TextButton(onClick = { showAddPinDialog = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun RockerPill(
+    label: String,
+    upIcon: ImageVector,
+    downIcon: ImageVector,
+    accent: Color,
+    onUp: () -> Unit,
+    onDown: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier
+            .height(160.dp)
+            .clip(RoundedCornerShape(26.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.5.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(26.dp)),
+    ) {
+        IconButton(onClick = onUp, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+            Icon(upIcon, contentDescription = "$label Up", tint = accent)
+        }
+        Text(label, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        IconButton(onClick = onDown, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+            Icon(downIcon, contentDescription = "$label Down", tint = accent)
+        }
+    }
+}
+
+@Composable
+private fun ChatScreen(
+    messages: List<ChatBubble>,
+    onSend: (String) -> Unit,
+    onConfirmPcAction: (String) -> Unit,
+) {
+    var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val chips = listOf(
+                "open youtube and play naatu naatu song in telugu",
+                "open crunchyroll and search solo leveling",
+                "list my installed tv apps",
+                "volume up 4 and mute",
+                "what's playing",
+                "clear background apps",
+                "turn off pc",
+            )
+            items(chips) { chip ->
+                AssistChip(
+                    onClick = { onSend(chip) },
+                    label = { Text(chip, maxLines = 1) },
+                    shape = CircleShape,
+                )
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(24.dp))
+                .padding(12.dp),
+        ) {
+            items(messages) { msg ->
+                Row(
+                    horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (msg.isUser) ExpressiveColors.Teal else ExpressiveColors.Panel2,
+                        ),
+                        modifier = Modifier.widthIn(max = 315.dp),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                msg.text,
+                                color = if (msg.isUser) ExpressiveColors.TealTextOn else ExpressiveColors.Text,
+                                fontSize = 14.sp,
+                                fontWeight = if (msg.isUser) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                            if (msg.steps.isNotEmpty()) {
+                                msg.steps.chunked(2).forEach { row ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        row.forEach { step ->
+                                            Text(
+                                                "✓ $step",
+                                                color = ExpressiveColors.Cyan,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF25332E))
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (msg.pendingPcAction != null && msg.pendingPcLabel != null) {
+                                Button(
+                                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Orange, contentColor = ExpressiveColors.TealTextOn),
+                                    onClick = { onConfirmPcAction(msg.pendingPcAction) },
+                                ) { Text(msg.pendingPcLabel, fontWeight = FontWeight.Bold) }
+                            }
+                            if (msg.suggestions.isNotEmpty()) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(msg.suggestions) { sug ->
+                                        Text(
+                                            sug,
+                                            color = ExpressiveColors.Orange,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(ExpressiveColors.PowerBg)
+                                                .border(1.dp, ExpressiveColors.PowerStroke, CircleShape)
+                                                .clickable { onSend(sug) }
+                                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                placeholder = { Text("Ask Remok AI to control any app or task...") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = {
+                    if (input.isNotBlank()) {
+                        onSend(input.trim())
+                        input = ""
+                    }
+                }),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.weight(1f),
+            )
+            FloatingActionButton(
+                onClick = {
+                    if (input.isNotBlank()) {
+                        onSend(input.trim())
+                        input = ""
+                    }
+                },
+                containerColor = ExpressiveColors.Orange,
+                contentColor = Color.White,
+                shape = CircleShape,
+            ) { Icon(Icons.AutoMirrored.Rounded.Send, "Send") }
+        }
+    }
+}
+
+@Composable
+private fun TvDetailsSection(
+    pcOnline: Boolean,
+    useDirect: Boolean,
+    directState: DirectTvState,
+    directAdbConnected: Boolean,
+    details: TvDetails?,
+    onRefresh: () -> Unit,
+    onToggleAdb: () -> Unit,
+    onStopApp: (String) -> Unit,
+    onClearRam: () -> Unit,
+    onLaunch: (String) -> Unit,
+) {
+    val adbReady = (details?.adbConnected == true) || (useDirect && directAdbConnected)
+    val canTryAdb = pcOnline || !directState.host.isNullOrBlank() || true
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!pcOnline) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "Direct Android Mode (${directState.state}) • Direct TV ADB (${if (directAdbConnected) "Connected" else "Ready to connect"}) — runs directly on your phone with zero PC.",
+                    modifier = Modifier.padding(14.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Now Playing & Foreground", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onRefresh) { Icon(Icons.Rounded.Refresh, "Refresh") }
+                }
+                Text("App: ${details?.foregroundName ?: directState.currentApp ?: "—"}", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (details?.nowPlayingTitle != null) {
+                        "${details.nowPlayingState ?: "ACTIVE"}: ${details.nowPlayingTitle} (${details.nowPlayingApp})"
+                    } else if (adbReady) {
+                        "No active media session right now."
+                    } else {
+                        "Tap Connect TV ADB below to see exact song/video titles and clear RAM directly from your phone (no PC needed)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    onClick = onToggleAdb,
+                    enabled = canTryAdb,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (adbReady) ExpressiveColors.Coral else ExpressiveColors.Teal,
+                        contentColor = if (adbReady) Color.White else ExpressiveColors.TealTextOn,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (adbReady) "Disconnect TV ADB" else "Connect TV ADB (No PC)", fontWeight = FontWeight.Bold) }
+                details?.adbError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("TV Background RAM", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    FilledTonalButton(onClick = onClearRam, enabled = adbReady, shape = RoundedCornerShape(14.dp)) {
+                        Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear All")
+                    }
+                }
+                if (details?.ramTotalMb != null) {
+                    val pct = details.ramPercent ?: 0
+                    Text("${details.ramUsedMb} MB / ${details.ramTotalMb} MB (${details.ramFreeMb} MB free • $pct%)")
+                    LinearProgressIndicator(
+                        progress = { (pct / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(10.dp).clip(CircleShape),
+                    )
+                }
+                val bg = details?.backgroundApps.orEmpty()
+                if (bg.isEmpty()) {
+                    Text(
+                        if (details?.adbConnected == true) "No extra background apps in RAM."
+                        else "Connect TV ADB to list and remove background apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    bg.forEach { app ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(app.name, fontWeight = FontWeight.SemiBold)
+                                Text("${app.packageName} • ${app.ramMb} MB", fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { onStopApp(app.packageName) }) {
+                                Text("Stop", color = ExpressiveColors.Coral, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("App History", fontWeight = FontWeight.Bold)
+                val hist = details?.appHistory.orEmpty()
+                if (hist.isEmpty()) {
+                    Text("No app history loaded yet.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    hist.take(15).forEach { item ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.label, fontWeight = FontWeight.SemiBold)
+                                Text("${item.appId} • ${item.count}x", fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { onLaunch(item.appId) }) { Text("Open") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcAndLinkSection(
+    pcOnline: Boolean,
+    status: RemoteStatus?,
+    serverUrl: String,
+    onPcPower: (String, String) -> Unit,
+    onSavePin: (String, Boolean) -> Unit,
+    onToggleTunnel: () -> Unit,
+    onUseAnywhereUrl: (String) -> Unit,
+    onOpenServerSettings: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    var pinInput by remember { mutableStateOf("") }
+    var reqPinLan by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!pcOnline) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "Your PC ($serverUrl) is offline right now. That's okay — Direct TV mode is controlling your TV without the PC!",
+                    modifier = Modifier.padding(14.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("PC Power (${status?.pc?.hostname ?: "PC"})", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                status?.pc?.let { pc ->
+                    val h = pc.uptimeSeconds / 3600
+                    val m = (pc.uptimeSeconds % 3600) / 60
+                    Text("Uptime: ${h}h ${m}m • RAM: ${pc.ramUsedGb}/${pc.ramTotalGb} GB (${pc.ramPercent}%)")
+                    if (pc.scheduledAction != null) {
+                        Text(
+                            "Scheduled PC ${pc.scheduledAction} active!",
+                            color = ExpressiveColors.Coral,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { onPcPower("shutdown", "Turn Off PC?") },
+                        enabled = pcOnline,
+                        colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Coral),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Turn Off PC") }
+                    FilledTonalButton(
+                        onClick = { onPcPower("restart", "Restart PC?") },
+                        enabled = pcOnline,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Restart PC") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilledTonalButton(
+                        onClick = { onPcPower("sleep", "Sleep PC?") },
+                        enabled = pcOnline,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Sleep PC") }
+                    Button(
+                        onClick = { onPcPower("cancel", "Cancel") },
+                        enabled = pcOnline,
+                        colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Cyan),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Cancel Shutdown") }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Cloud, null, tint = ExpressiveColors.Cyan)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Anywhere Access & Security", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                }
+                Text("PC Server URL: $serverUrl", style = MaterialTheme.typography.bodySmall)
+                FilledTonalButton(
+                    onClick = onOpenServerSettings,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Change Server URL (Home Wi-Fi / Anywhere)") }
+
+                HorizontalDivider()
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Lock, null, tint = ExpressiveColors.Mint)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (status?.pinConfigured == true) "Access PIN is Set" else "Set Access PIN (Required for Online)",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it },
+                        placeholder = { Text("4+ digit PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        enabled = pcOnline,
+                        onClick = {
+                            if (pinInput.length >= 4) {
+                                onSavePin(pinInput, reqPinLan)
+                                pinInput = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                    ) { Text("Save") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = reqPinLan, onCheckedChange = { reqPinLan = it })
+                    Text("Also require PIN on Home Wi-Fi", style = MaterialTheme.typography.bodySmall)
+                }
+
+                Button(
+                    enabled = pcOnline,
+                    onClick = onToggleTunnel,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (status?.tunnelStatus == "running") ExpressiveColors.Coral else ExpressiveColors.Mint,
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (status?.tunnelStatus == "running") "Stop Online Tunnel" else "Go Online (Anywhere Tunnel)",
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                status?.tunnelUrl?.let { url ->
+                    Text("Online URL (TV + RAM + PC): $url", color = ExpressiveColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(
+                            onClick = { clipboard.setText(AnnotatedString(url)) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Copy URL", fontSize = 12.sp) }
+                        Button(
+                            onClick = { onUseAnywhereUrl(url) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Use Anywhere", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TailscaleCard(
+    netSnap: com.sarada.tvremote.direct.NetworkSnapshot,
+    savedTailscaleTvIp: String,
+    onSaveTailscaleTvIp: (String) -> Unit,
+    onConnectTailscaleTv: (String) -> Unit,
+    onOpenTailscale: () -> Unit,
+) {
+    var tsIpInput by remember(savedTailscaleTvIp) { mutableStateOf(savedTailscaleTvIp) }
+    val isTsOn = !netSnap.tailscaleIp.isNullOrBlank()
+
+    Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.Wifi, null, tint = if (isTsOn) ExpressiveColors.Teal else ExpressiveColors.Muted)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Tailscale Remote Access (Optional, No PC)", fontWeight = FontWeight.Bold)
+                    Text(
+                        when {
+                            isTsOn -> "Active on phone (${netSnap.tailscaleIp}) — Auto-switch ready on 5G!"
+                            netSnap.tailscaleInstalled -> "Installed on phone (currently OFF) — tap Open to toggle ON."
+                            else -> "Optional: install Tailscale on phone & TV to control your TV from 5G anywhere."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isTsOn) ExpressiveColors.Cyan else ExpressiveColors.Muted,
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = tsIpInput,
+                    onValueChange = { tsIpInput = it },
+                    placeholder = { Text("Your TV Tailscale IP (100.x.x.x)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = { onSaveTailscaleTvIp(tsIpInput.trim()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                    shape = RoundedCornerShape(14.dp),
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                FilledTonalButton(
+                    onClick = onOpenTailscale,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (isTsOn) "Tailscale App" else "Turn ON Tailscale", fontSize = 12.sp) }
+                if (tsIpInput.isNotBlank()) {
+                    Button(
+                        onClick = { onConnectTailscaleTv(tsIpInput.trim()) },
+                        colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Orange, contentColor = ExpressiveColors.TealTextOn),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Connect TV via Tailscale", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectTvDialog(
+    useDirect: Boolean,
+    tvState: String,
+    discovered: List<DiscoveredTv>,
+    savedHost: String?,
+    savedName: String?,
+    savedTailscaleIp: String?,
+    lastError: String?,
+    onDismiss: () -> Unit,
+    onScan: () -> Unit,
+    onConnect: (String, String?) -> Unit,
+    onPair: (String) -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    var manualIp by remember { mutableStateOf("") }
+    var pinCode by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Connect to Android TV") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("TVs on Wi-Fi", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onScan) { Text("Scan") }
+                }
+                if (discovered.isEmpty()) {
+                    Text("Tap Scan on the same Wi-Fi, or enter your TV IP below.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    discovered.forEach { d ->
+                        FilledTonalButton(
+                            onClick = { onConnect(d.host, d.name) },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("${d.name} (${d.host})") }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = manualIp,
+                        onValueChange = { manualIp = it },
+                        placeholder = { Text("TV IP (e.g. 192.168.1.50 or 100.x)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = { if (manualIp.isNotBlank()) onConnect(manualIp.trim(), null) }) { Text("Go") }
+                }
+                if (!savedHost.isNullOrBlank() || !savedTailscaleIp.isNullOrBlank()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        savedHost?.let { sh ->
+                            FilledTonalButton(
+                                onClick = { onConnect(sh, savedName) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Saved TV ($sh)", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        }
+                        savedTailscaleIp?.let { ts ->
+                            FilledTonalButton(
+                                onClick = { onConnect(ts, "TV (Tailscale)") },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Tailscale ($ts)", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        }
+                    }
+                }
+                lastError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                if (tvState == "pairing") {
+                    Text("Enter 6-character code shown on your TV:", fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = pinCode,
+                            onValueChange = { pinCode = it },
+                            placeholder = { Text("Code") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(onClick = { if (pinCode.isNotBlank()) onPair(pinCode.trim()) }) { Text("Pair") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        dismissButton = {
+            if (tvState == "connected") {
+                TextButton(onClick = onDisconnect) { Text("Disconnect", color = ExpressiveColors.Coral) }
+            }
+        },
+    )
+}
+
+@Composable
+private fun AppUpdatesSection(
+    currentVersion: String,
+    repoInput: String,
+    onRepoChange: (String) -> Unit,
+    onSaveRepo: () -> Unit,
+    checking: Boolean,
+    otaInfo: OtaReleaseInfo?,
+    onCheckUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = ExpressiveColors.Panel),
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(24.dp)),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = ExpressiveColors.Teal)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("App Updates (OTA)", fontWeight = FontWeight.Bold)
+                    Text("Installed version: v$currentVersion", style = MaterialTheme.typography.bodySmall, color = ExpressiveColors.Muted)
+                }
+                if (otaInfo?.updateAvailable == true) {
+                    FilledTonalButton(onClick = onOpenUpdateDialog, shape = RoundedCornerShape(14.dp)) {
+                        Text("Install ${otaInfo.versionTag}", fontSize = 12.sp)
+                    }
+                }
+            }
+            Text(
+                "Checks GitHub Releases automatically on startup so users get bug fixes and new features in 1 tap.",
+                style = MaterialTheme.typography.bodySmall,
+                color = ExpressiveColors.Muted,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = repoInput,
+                    onValueChange = onRepoChange,
+                    placeholder = { Text("GitHub repo: owner/repo") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(onClick = onSaveRepo, shape = RoundedCornerShape(16.dp)) {
+                    Text("Save")
+                }
+            }
+            Button(
+                onClick = onCheckUpdates,
+                enabled = !checking && repoInput.trim().contains('/'),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (checking) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Checking GitHub Releases...")
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Check for Updates Now")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OtaUpdateDialog(
+    currentVersion: String,
+    release: OtaReleaseInfo,
+    downloading: Boolean,
+    progress: Float,
+    onDismiss: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+    onOpenBrowser: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Update Ready: ${release.versionTag}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Current: v$currentVersion -> Latest: ${release.versionTag}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ExpressiveColors.Teal,
+                )
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = ExpressiveColors.Panel2),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        release.changelog.take(600),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+                if (downloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            if (progress > 0f) "Downloading APK... ${(progress * 100).toInt()}%" else "Connecting to release asset...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ExpressiveColors.Muted,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !downloading,
+                onClick = onDownloadAndInstall,
+            ) {
+                Text(if (release.apkDownloadUrl != null) "Download & Install" else "Open Release Page")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(enabled = !downloading, onClick = onOpenBrowser) { Text("Browser") }
+                TextButton(enabled = !downloading, onClick = onDismiss) { Text("Later") }
+            }
+        },
+    )
+}
