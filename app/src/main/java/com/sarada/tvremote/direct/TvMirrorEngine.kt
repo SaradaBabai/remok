@@ -35,16 +35,19 @@ enum class MirrorQuality(
     val height: Int,
     val bitrateBps: Int,
     val fps: Int,
+    val isJpegSafe: Boolean = false,
+    val jpegQuality: Int = 60,
+    val sleepMs: Int = 45,
 ) {
-    AUTO("Auto", 1280, 720, 2_800_000, 30),
-    ULTRA("1080p", 1920, 1080, 4_200_000, 30),
-    HIGH("720p", 1280, 720, 2_600_000, 30),
-    MEDIUM("480p", 854, 480, 1_200_000, 30),
-    LOW("360p", 640, 360, 520_000, 24),
+    SAFE("TV Safe", 576, 324, 0, 12, true, 60, 45),
+    CRISP("480p Safe", 854, 480, 0, 10, true, 66, 65),
+    LOW("360p H.264", 640, 360, 520_000, 15, false),
+    MEDIUM("480p H.264", 854, 480, 1_100_000, 20, false),
+    HIGH("720p H.264", 1280, 720, 2_200_000, 24, false),
 }
 
 data class MirrorStreamStats(
-    val activeTier: MirrorQuality = MirrorQuality.MEDIUM,
+    val activeTier: MirrorQuality = MirrorQuality.SAFE,
     val fps: Int = 0,
     val kbps: Int = 0,
     val latencyMs: Int = 0,
@@ -81,8 +84,8 @@ class TvMirrorEngine(
 
     @Volatile private var targetSurface: Surface? = null
     @Volatile private var codec: MediaCodec? = null
-    @Volatile private var userQuality: MirrorQuality = MirrorQuality.AUTO
-    @Volatile private var activeTier: MirrorQuality = MirrorQuality.MEDIUM
+    @Volatile private var userQuality: MirrorQuality = MirrorQuality.SAFE
+    @Volatile private var activeTier: MirrorQuality = MirrorQuality.SAFE
     @Volatile private var isPaused: Boolean = false
     @Volatile private var isAudioMuted: Boolean = false
     @Volatile private var audioTrack: AudioTrack? = null
@@ -107,7 +110,7 @@ class TvMirrorEngine(
     fun setQualityPreference(q: MirrorQuality) {
         if (userQuality == q) return
         userQuality = q
-        activeTier = if (q == MirrorQuality.AUTO) pickInitialAutoTier() else q
+        activeTier = q
         restartVideoSignal = true
     }
 
@@ -190,17 +193,17 @@ class TvMirrorEngine(
         )
     }
 
-    fun start(host: String, port: Int = 5555, quality: MirrorQuality = MirrorQuality.AUTO) {
+    fun start(host: String, port: Int = 5555, quality: MirrorQuality = MirrorQuality.SAFE) {
         stop()
         currentHost = host.trim()
         currentPort = port
         userQuality = quality
         isPaused = false
-        activeTier = if (quality == MirrorQuality.AUTO) pickInitialAutoTier() else quality
+        activeTier = quality
         _fallbackBitmap.value = null
         _stats.value = MirrorStreamStats(
             activeTier = activeTier,
-            modeLabel = "Connecting H.264...",
+            modeLabel = "Connecting ${activeTier.label}...",
             audioState = "Starting audio...",
             buffering = true,
             error = null,
@@ -248,18 +251,6 @@ class TvMirrorEngine(
         pushedAgentTarget = targetKey
     }
 
-    private fun pickInitialAutoTier(): MirrorQuality {
-        val isTailscale = currentHost.startsWith("100.")
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-        val unmeteredWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        return when {
-            !isTailscale && unmeteredWifi -> MirrorQuality.HIGH
-            else -> MirrorQuality.MEDIUM
-        }
-    }
-
     private suspend fun runVideoLoop(mux: DirectAdbClient.AdbMultiplexSession) {
         var useAgent = true
         var useScreenrecord = false
@@ -271,18 +262,34 @@ class TvMirrorEngine(
                 continue
             }
             restartVideoSignal = false
-            val tier = if (userQuality == MirrorQuality.AUTO) activeTier else userQuality
+            val tier = userQuality
+            activeTier = tier
+
+            if (tier.isJpegSafe && useAgent) {
+                val ok = runSafeLiteLoop(mux, tier)
+                if (isPaused || restartVideoSignal || mux.closed) continue
+                if (!ok) {
+                    // Device doesn't support captureDisplay; fall back gently to 360p low-CPU H.264
+                    userQuality = MirrorQuality.LOW
+                    activeTier = MirrorQuality.LOW
+                    continue
+                }
+                delay(80)
+                continue
+            }
+
+            _fallbackBitmap.value = null
             _stats.value = _stats.value.copy(
                 activeTier = tier,
-                modeLabel = "H.264 ${tier.label}",
+                modeLabel = tier.label,
                 buffering = true,
                 error = null,
             )
 
             val cmd = if (useAgent) {
-                "exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent video ${tier.width} ${tier.height} ${tier.bitrateBps} ${tier.fps}"
+                "exec:CLASSPATH=/data/local/tmp/remok-agent.dex nice -n 15 app_process / TvMediaAgent video ${tier.width} ${tier.height} ${tier.bitrateBps} ${tier.fps}"
             } else {
-                "exec:screenrecord --output-format=h264 --size ${tier.width}x${tier.height} --bit-rate ${tier.bitrateBps} --time-limit 180 -"
+                "exec:nice -n 15 screenrecord --output-format=h264 --size ${tier.width}x${tier.height} --bit-rate ${tier.bitrateBps} --time-limit 180 -"
             }
 
             val streamStartMs = System.currentTimeMillis()
@@ -415,44 +422,8 @@ class TvMirrorEngine(
                             fps = curFps,
                             kbps = curKbps,
                             latencyMs = frameIntervalMs,
-                            modeLabel = "H.264 ${tier.label}",
+                            modeLabel = tier.label,
                         )
-
-                        // Fast Adaptive Bitrate Engine in AUTO mode
-                        if (userQuality == MirrorQuality.AUTO && receivedNalCount > 4) {
-                            val stallMs = now - lastFrameMs
-                            val lowRate = curKbps < (tier.bitrateBps / 1000.0) * 0.35 && curFps < 10
-                            if (stallMs > 1100L || lowRate || drainedChunks >= 14) {
-                                stableHealthyWindows = 0
-                                val nextDown = when (tier) {
-                                    MirrorQuality.ULTRA -> MirrorQuality.HIGH
-                                    MirrorQuality.HIGH -> MirrorQuality.MEDIUM
-                                    MirrorQuality.MEDIUM -> MirrorQuality.LOW
-                                    else -> null
-                                }
-                                if (nextDown != null) {
-                                    activeTier = nextDown
-                                    restartVideoSignal = true
-                                    break
-                                }
-                            } else if (curFps >= 18) {
-                                stableHealthyWindows++
-                                if (stableHealthyWindows >= 3) {
-                                    stableHealthyWindows = 0
-                                    val nextUp = when (tier) {
-                                        MirrorQuality.LOW -> MirrorQuality.MEDIUM
-                                        MirrorQuality.MEDIUM -> MirrorQuality.HIGH
-                                        MirrorQuality.HIGH -> if (!currentHost.startsWith("100.") && curFps >= 24) MirrorQuality.ULTRA else null
-                                        else -> null
-                                    }
-                                    if (nextUp != null) {
-                                        activeTier = nextUp
-                                        restartVideoSignal = true
-                                        break
-                                    }
-                                }
-                            }
-                        }
                         bytesInWindow = 0L
                         framesInWindow = 0
                         windowStartMs = now
@@ -499,54 +470,166 @@ class TvMirrorEngine(
                 continue
             }
             val t0 = System.currentTimeMillis()
-            val tier = if (userQuality == MirrorQuality.AUTO) activeTier else userQuality
-            try {
-                val png = directAdb.captureScreenPng()
-                val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                if (png.isEmpty()) {
-                    _stats.value = _stats.value.copy(
-                        buffering = false,
-                        error = "Protected (DRM) content or blank frame — Netflix/Prime/Hotstar block capture.",
-                    )
-                    delay(800)
-                    continue
+        val tier = userQuality
+        try {
+            val png = directAdb.captureScreenPng()
+            val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            if (png.isEmpty()) {
+                _stats.value = _stats.value.copy(
+                    buffering = false,
+                    error = "Protected (DRM) content or blank frame — Netflix/Prime/Hotstar block capture.",
+                )
+                delay(800)
+                continue
+            }
+            val sample = when (tier) {
+                MirrorQuality.HIGH -> 1
+                MirrorQuality.CRISP, MirrorQuality.MEDIUM -> 2
+                else -> 3
+            }
+            val bmp = withContext(Dispatchers.Default) {
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(png, 0, png.size, opts)?.asImageBitmap()
+            }
+            if (bmp != null) {
+                _fallbackBitmap.value = bmp
+                val kbps = ((png.size * 8.0) / elapsed).toInt()
+                val fps = (1000.0 / elapsed).toInt().coerceAtLeast(1)
+                _stats.value = _stats.value.copy(
+                    activeTier = tier,
+                    fps = fps,
+                    kbps = kbps,
+                    modeLabel = "Snapshot ${tier.label}",
+                    buffering = false,
+                    error = null,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            _stats.value = _stats.value.copy(error = e.message, buffering = false)
+            delay(500)
+        }
+        delay(120)
+    }
+}
+
+    /**
+     * Zero-TV-stutter capture loop (`captureDisplay` + `nice -n 15` JPEG frames):
+     * Avoids `MediaCodec` CPU/RAM thrashing (`c2.android.avc` / `kswapd0`) so TV playback stays 100% smooth.
+     */
+    private suspend fun runSafeLiteLoop(mux: DirectAdbClient.AdbMultiplexSession, tier: MirrorQuality): Boolean {
+        _stats.value = _stats.value.copy(
+            activeTier = tier,
+            modeLabel = "${tier.label} (Zero TV Lag)",
+            buffering = true,
+            error = null,
+        )
+        val cmd = "exec:CLASSPATH=/data/local/tmp/remok-agent.dex nice -n 15 app_process / TvMediaAgent lite ${tier.width} ${tier.height} ${tier.jpegQuality} ${tier.sleepMs}"
+        var stream: DirectAdbClient.AdbStream? = null
+        var receivedFrames = 0
+        try {
+            stream = mux.openStream(cmd)
+            var headerParsed = false
+            val rawAcc = ByteArrayOutputStream(131072)
+            var bytesInWindow = 0L
+            var framesInWindow = 0
+            var windowStartMs = System.currentTimeMillis()
+            var lastFrameMs = System.currentTimeMillis()
+
+            for (firstChunk in stream.incoming) {
+                if (isPaused || restartVideoSignal || mux.closed) break
+                rawAcc.write(firstChunk)
+                bytesInWindow += firstChunk.size
+                var drained = 1
+                while (drained < 16) {
+                    val extra = stream.incoming.tryReceive().getOrNull() ?: break
+                    rawAcc.write(extra)
+                    bytesInWindow += extra.size
+                    drained++
                 }
-                val sample = when (tier) {
-                    MirrorQuality.HIGH -> 1
-                    MirrorQuality.MEDIUM -> 2
-                    else -> 4
+
+                var data = rawAcc.toByteArray()
+                var offset = 0
+                if (!headerParsed) {
+                    val txt = String(data, 0, minOf(data.size, 128), Charsets.UTF_8)
+                    if (txt.startsWith("ERR:")) {
+                        return false
+                    }
+                    if (data.size < 20) continue
+                    if (data[0] == 'R'.code.toByte() && data[1] == 'M'.code.toByte()
+                        && data[2] == 'K'.code.toByte() && data[3] == 'J'.code.toByte()
+                    ) {
+                        val bb = ByteBuffer.wrap(data, 0, 20).order(ByteOrder.LITTLE_ENDIAN)
+                        val sw = bb.getInt(12).coerceIn(320, 3840)
+                        val sh = bb.getInt(16).coerceIn(180, 2160)
+                        _stats.value = _stats.value.copy(tvWidth = sw, tvHeight = sh)
+                        headerParsed = true
+                        offset = 20
+                    } else {
+                        return false
+                    }
                 }
-                val bmp = withContext(Dispatchers.Default) {
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    BitmapFactory.decodeByteArray(png, 0, png.size, opts)?.asImageBitmap()
+
+                var latestJpeg: ByteArray? = null
+                while (offset + 4 <= data.size) {
+                    val frameLen = ByteBuffer.wrap(data, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    if (frameLen <= 0 || frameLen > 4 * 1024 * 1024) {
+                        offset = data.size
+                        break
+                    }
+                    if (offset + 4 + frameLen > data.size) break
+                    latestJpeg = data.copyOfRange(offset + 4, offset + 4 + frameLen)
+                    offset += 4 + frameLen
+                    framesInWindow++
+                    receivedFrames++
                 }
-                if (bmp != null) {
-                    _fallbackBitmap.value = bmp
-                    val kbps = ((png.size * 8.0) / elapsed).toInt()
-                    val fps = (1000.0 / elapsed).toInt().coerceAtLeast(1)
-                    if (userQuality == MirrorQuality.AUTO) {
-                        activeTier = when {
-                            elapsed > 1400L -> MirrorQuality.LOW
-                            elapsed > 700L -> MirrorQuality.MEDIUM
-                            else -> MirrorQuality.HIGH
+
+                rawAcc.reset()
+                if (offset < data.size) {
+                    rawAcc.write(data, offset, data.size - offset)
+                }
+
+                if (latestJpeg != null) {
+                    val bmp = withContext(Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(latestJpeg, 0, latestJpeg.size)?.asImageBitmap()
+                    }
+                    if (bmp != null) {
+                        _fallbackBitmap.value = bmp
+                        val nowMs = System.currentTimeMillis()
+                        val gap = (nowMs - lastFrameMs).toInt().coerceIn(20, 1500)
+                        lastFrameMs = nowMs
+                        if (_stats.value.buffering) {
+                            _stats.value = _stats.value.copy(buffering = false, error = null, latencyMs = gap)
                         }
                     }
-                    _stats.value = _stats.value.copy(
-                        activeTier = activeTier,
-                        fps = fps,
-                        kbps = kbps,
-                        modeLabel = "Snapshot ${activeTier.label}",
-                        buffering = false,
-                        error = null,
-                    )
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                _stats.value = _stats.value.copy(error = e.message, buffering = false)
-                delay(500)
+
+                val now = System.currentTimeMillis()
+                if (now - windowStartMs >= 1300L) {
+                    val elapsedSec = ((now - windowStartMs) / 1000.0).coerceAtLeast(0.4)
+                    val curKbps = ((bytesInWindow * 8.0) / 1000.0 / elapsedSec).toInt()
+                    val curFps = (framesInWindow / elapsedSec).toInt()
+                    val frameInt = if (curFps > 0) (1000 / curFps).coerceIn(30, 1500) else (now - lastFrameMs).toInt()
+                    _stats.value = _stats.value.copy(
+                        activeTier = tier,
+                        fps = curFps,
+                        kbps = curKbps,
+                        latencyMs = frameInt,
+                        modeLabel = tier.label,
+                    )
+                    bytesInWindow = 0L
+                    framesInWindow = 0
+                    windowStartMs = now
+                }
             }
-            delay(if (tier == MirrorQuality.LOW) 220 else 60)
+            return receivedFrames > 0 || isPaused || restartVideoSignal || mux.closed
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return receivedFrames > 0
+        } finally {
+            try { stream?.close() } catch (_: Exception) {}
         }
     }
 

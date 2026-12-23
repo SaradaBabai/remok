@@ -1,5 +1,6 @@
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.media.AudioFormat;
@@ -12,11 +13,15 @@ import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Process;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
 
+import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -42,11 +47,17 @@ public class TvMediaAgent {
         if ("audio".equalsIgnoreCase(mode)) {
             boolean allowMicFallback = args.length > 1 && "1".equals(args[1]);
             runAudio(allowMicFallback);
+        } else if ("lite".equalsIgnoreCase(mode)) {
+            int w = args.length > 1 ? parseInt(args[1], 576) : 576;
+            int h = args.length > 2 ? parseInt(args[2], 324) : 324;
+            int q = args.length > 3 ? parseInt(args[3], 60) : 60;
+            int sleepMs = args.length > 4 ? parseInt(args[4], 45) : 45;
+            runLiteJpeg(w, h, q, sleepMs);
         } else {
             int w = args.length > 1 ? parseInt(args[1], 854) : 854;
             int h = args.length > 2 ? parseInt(args[2], 480) : 480;
             int br = args.length > 3 ? parseInt(args[3], 1000000) : 1000000;
-            int fps = args.length > 4 ? parseInt(args[4], 30) : 30;
+            int fps = args.length > 4 ? parseInt(args[4], 20) : 20;
             runVideo(w, h, br, fps);
         }
         System.exit(0);
@@ -90,7 +101,135 @@ public class TvMediaAgent {
         return new int[]{dw, dh};
     }
 
+    private static void runLiteJpeg(int reqW, int reqH, int jpegQuality, int sleepMs) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        } catch (Throwable ignored) {}
+
+        Context ctx = resolveShellContext();
+        int[] dispSize = detectDisplaySize(ctx);
+        int srcW = dispSize[0];
+        int srcH = dispSize[1];
+        int outW = Math.max(320, Math.min(1280, (reqW / 2) * 2));
+        int outH = Math.max(180, (((outW * srcH) / srcW) / 2) * 2);
+        int quality = Math.max(30, Math.min(85, jpegQuality));
+        int interval = Math.max(20, Math.min(250, sleepMs));
+
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            IBinder token = null;
+            try {
+                long[] ids = (long[]) sc.getMethod("getPhysicalDisplayIds").invoke(null);
+                if (ids != null && ids.length > 0) {
+                    token = (IBinder) sc.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+                }
+            } catch (Throwable ignored) {}
+            if (token == null) {
+                try {
+                    token = (IBinder) sc.getMethod("getInternalDisplayToken").invoke(null);
+                } catch (Throwable ignored) {}
+            }
+
+            Constructor<?> bCtor = null;
+            Method bSetSize = null;
+            Method bBuild = null;
+            Method capDisplay = null;
+            if (token != null) {
+                try {
+                    Class<?> bCls = Class.forName("android.view.SurfaceControl$DisplayCaptureArgs$Builder");
+                    Class<?> dcaCls = Class.forName("android.view.SurfaceControl$DisplayCaptureArgs");
+                    bCtor = bCls.getConstructor(IBinder.class);
+                    bSetSize = bCls.getMethod("setSize", int.class, int.class);
+                    bBuild = bCls.getMethod("build");
+                    capDisplay = sc.getMethod("captureDisplay", dcaCls);
+                } catch (Throwable ignored) {
+                    capDisplay = null;
+                }
+            }
+
+            Method legacyScreenshot = null;
+            if (capDisplay == null) {
+                try {
+                    legacyScreenshot = sc.getMethod("screenshot", Rect.class, int.class, int.class, int.class);
+                } catch (Throwable ignored) {}
+            }
+
+            if (capDisplay == null && legacyScreenshot == null) {
+                System.out.write("ERR:captureDisplay unavailable\n".getBytes("UTF-8"));
+                System.out.flush();
+                return;
+            }
+
+            OutputStream out = System.out;
+            ByteBuffer hdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+            hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put((byte) 'J');
+            hdr.putInt(outW);
+            hdr.putInt(outH);
+            hdr.putInt(srcW);
+            hdr.putInt(srcH);
+            out.write(hdr.array());
+            out.flush();
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+            ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+
+            while (true) {
+                Bitmap hwBmp = null;
+                Object shb = null;
+                try {
+                    if (capDisplay != null) {
+                        Object b = bCtor.newInstance(token);
+                        bSetSize.invoke(b, outW, outH);
+                        Object dca = bBuild.invoke(b);
+                        shb = capDisplay.invoke(null, dca);
+                        if (shb != null) {
+                            hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
+                        }
+                    } else if (legacyScreenshot != null) {
+                        hwBmp = (Bitmap) legacyScreenshot.invoke(null, new Rect(0, 0, srcW, srcH), outW, outH, 0);
+                    }
+
+                    if (hwBmp != null) {
+                        Bitmap swBmp = (Build.VERSION.SDK_INT >= 26 && hwBmp.getConfig() == Bitmap.Config.HARDWARE)
+                                ? hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                : hwBmp;
+                        baos.reset();
+                        swBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                        if (swBmp != hwBmp) swBmp.recycle();
+                        hwBmp.recycle();
+                        hwBmp = null;
+
+                        byte[] jpeg = baos.toByteArray();
+                        if (jpeg.length > 0) {
+                            lenBuf.clear();
+                            lenBuf.putInt(jpeg.length);
+                            out.write(lenBuf.array());
+                            out.write(jpeg);
+                            out.flush();
+                        }
+                    }
+                } finally {
+                    if (hwBmp != null) {
+                        try { hwBmp.recycle(); } catch (Throwable ignored) {}
+                    }
+                    if (shb != null) {
+                        try { shb.getClass().getMethod("close").invoke(shb); } catch (Throwable ignored) {}
+                    }
+                }
+                Thread.sleep(interval);
+            }
+        } catch (Throwable t) {
+            try {
+                System.out.write(("ERR:" + t.getMessage() + "\n").getBytes("UTF-8"));
+                System.out.flush();
+            } catch (Exception ignored) {}
+        }
+    }
+
     private static void runVideo(int reqW, int reqH, int bitrate, int fps) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        } catch (Throwable ignored) {}
         Context ctx = resolveShellContext();
         int[] dispSize = detectDisplaySize(ctx);
         int srcW = dispSize[0];
@@ -135,14 +274,10 @@ public class TvMediaAgent {
                     mf.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
                     mf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
                     mf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33000L);
-                    mf.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                    mf.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(fps * 2, 60));
+                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80000L);
+                    mf.setInteger(MediaFormat.KEY_PRIORITY, 1);
                     if (Build.VERSION.SDK_INT >= 29) {
                         mf.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-                    }
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        try { mf.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
                     }
                     candidate.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = candidate.createInputSurface();

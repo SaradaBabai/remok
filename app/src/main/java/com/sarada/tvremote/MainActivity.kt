@@ -3346,7 +3346,7 @@ private fun TvMirrorDialog(
     val stats by engine.stats.collectAsState()
     val fallbackBmp by engine.fallbackBitmap.collectAsState()
 
-    var qualityPref by remember { mutableStateOf(MirrorQuality.AUTO) }
+    var qualityPref by remember { mutableStateOf(MirrorQuality.SAFE) }
     var isPaused by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
@@ -3844,10 +3844,11 @@ private fun TvMirrorDialog(
 
                     if (stats.error != null) {
                         Text(stats.error!!, color = ExpressiveColors.Orange, fontSize = 11.sp)
-                    } else if (!stats.audioSupported && !demoMode) {
+                    } else if (!demoMode) {
                         Text(
-                            "Tip: Tap directly on the TV video above to click/swipe items, or enable ⌨️ Type below.",
-                            color = ExpressiveColors.Muted,
+                            if (qualityPref.isJpegSafe) "TV Safe mode active — zero TV stutter/lag for audience; tap/swipe or type directly."
+                            else "H.264 mode active (uses higher TV CPU) — switch to 'TV Safe' if TV playback stutters.",
+                            color = if (qualityPref.isJpegSafe) ExpressiveColors.Teal else ExpressiveColors.Muted,
                             fontSize = 11.sp,
                         )
                     }
