@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.1)'
+        description: 'Release tag (e.g. v2.2)'
         required: false
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
       - name: Setup Gradle & Cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Resolve Release Tag
+      - name: Resolve Release Tag & Signing
         id: meta
         run: |
           if [ -n "${{ github.event.inputs.tag }}" ]; then
@@ -48,11 +48,34 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Decode Release Keystore (if configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > app/remok-release.jks
+            echo "HAS_KEYSTORE=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_KEYSTORE=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build Signed APK
+        env:
+          REMOK_STORE_FILE: app/remok-release.jks
+          REMOK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          REMOK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          REMOK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/remok.apk
+          else
+            ./gradlew assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/remok.apk
+          fi
 
       - name: Create GitHub Release & Upload APK
         uses: softprops/action-gh-release@v2
@@ -61,4 +84,5 @@ jobs:
           name: Remok ${{ steps.meta.outputs.tag }}
           make_latest: true
           generate_release_notes: true
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: |
+            app/build/outputs/apk/remok.apk

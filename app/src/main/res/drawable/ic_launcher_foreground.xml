@@ -3,14 +3,37 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Outer wireless AI signal arcs -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M36,24h36c6.6,0 12,5.4 12,12v36c0,6.6 -5.4,12 -12,12H36c-6.6,0 -12,-5.4 -12,-12V36c0,-6.6 5.4,-12 12,-12z"
-        android:fillAlpha="0.18" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FF3CD2C2"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M34,34 C45,23 63,23 74,34" />
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M54,34a14,14 0 1,0 0,28a14,14 0 1,0 0,-28zM54,42a6,6 0 1,1 0,12a6,6 0 1,1 0,-12z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FFA9F05D"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M41,41 C48,34 60,34 67,41" />
+    <!-- Sleek Remok body pill -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M40,68h10a3,3 0 0,1 0,6H40a3,3 0 0,1 0,-6zM58,68h10a3,3 0 0,1 0,6H58a3,3 0 0,1 0,-6z" />
+        android:fillColor="#FF1B2622"
+        android:strokeColor="#FF3CD2C2"
+        android:strokeWidth="2.4"
+        android:pathData="M42,46 L66,46 C70.4,46 74,49.6 74,54 L74,73 C74,77.4 70.4,81 66,81 L42,81 C37.6,81 34,77.4 34,73 L34,54 C34,49.6 37.6,46 42,46 Z" />
+    <!-- Glowing AI D-Pad core -->
+    <path
+        android:fillColor="#FFA9F05D"
+        android:pathData="M54,52 A8,8 0 1,0 54,68 A8,8 0 1,0 54,52 Z" />
+    <path
+        android:fillColor="#FF0D1412"
+        android:pathData="M54,56.8 A3.2,3.2 0 1,0 54,63.2 A3.2,3.2 0 1,0 54,56.8 Z" />
+    <!-- Quick Action Pills -->
+    <path
+        android:fillColor="#FF3CD2C2"
+        android:pathData="M43,72.5 L50,72.5 A1.5,1.5 0 0,1 50,75.5 L43,75.5 A1.5,1.5 0 0,1 43,72.5 Z" />
+    <path
+        android:fillColor="#FFF3924B"
+        android:pathData="M58,72.5 L65,72.5 A1.5,1.5 0 0,1 65,75.5 L58,75.5 A1.5,1.5 0 0,1 58,72.5 Z" />
 </vector>

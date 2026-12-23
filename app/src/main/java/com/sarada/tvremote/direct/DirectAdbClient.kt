@@ -519,4 +519,17 @@ class DirectAdbClient(context: Context) {
             null
         }
     }
+
+    suspend fun detectTvMacAddress(): String? {
+        return try {
+            val out = safeShell("cat /sys/class/net/wlan0/address /sys/class/net/eth0/address 2>/dev/null")
+            Regex("""([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})""")
+                .find(out)
+                ?.groupValues
+                ?.get(1)
+                ?.uppercase()
+        } catch (_: Exception) {
+            null
+        }
+    }
 }

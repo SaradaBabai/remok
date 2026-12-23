@@ -2,15 +2,29 @@
 
 A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to control any **Android TV / Google TV** directly from your phone — **no PC or server required**.
 
+## Screenshots
+
+| Remote & D-Pad | Live Now Playing | Remok AI + Voice Mic |
+| :---: | :---: | :---: |
+| ![Remote Control](screenshots/01-remote.png) | ![Live Now Playing](screenshots/02-touchpad-home.png) | ![Remok AI Chat](screenshots/03-remok-ai.png) |
+
+| Apps & Direct Cast | Tailscale & Wake-on-LAN | App Updates (OTA) |
+| :---: | :---: | :---: |
+| ![Apps and Cast](screenshots/04-apps-cast.png) | ![Tailscale and WoL](screenshots/05-settings-wol-ota.png) | ![In-App OTA](screenshots/06-ota-updates.png) |
+
+---
+
 ## Features
 
-- **Remok Ergonomic Remote Control**: Sleek dark UI with **D-Pad**, **Keypad (`123`)**, **Magic Touchpad**, **Quick More Keys**, flanking **Volume / Channel** rockers, thumb-zone **Back / Home / Menu** bar, **Media Transport**, and **Color Keys** (`Red`, `Green`, `Yellow`, `Blue`).
+- **Remok Ergonomic Remote Control**: Sleek dark UI with **D-Pad**, **Keypad (`123`)**, **Continuous Magic Touchpad** (`Glide • Tap OK • 2x Back • Hold Menu`), **Quick More Keys**, flanking **Volume / Channel** rockers, thumb-zone **Back / Home / Menu** bar, **Media Transport**, and **Color Keys** (`Red`, `Green`, `Yellow`, `Blue`).
+- **Live Home Now Playing**: Displays live currently playing video/song titles and app state right on the home screen card.
 - **Demo Mode**: Preview and test the full remote UI and Remok AI before connecting a TV.
-- **Custom Remok AI Chat**: Run multi-step natural-language TV tasks (and Telugu-English shorthand like `play`, `penchu`, `thagginchu`, `lo`, `chesi`):
+- **Custom Remok AI Chat + Voice Mic**: Speak with Android Speech-to-Text (`Mic`) or type multi-step natural-language TV tasks (and Telugu-English shorthand like `play`, `penchu`, `thagginchu`, `lo`, `chesi`):
   - `"Open YouTube and play Naatu Naatu"`
   - `"Open Crunchyroll and search Solo Leveling"`
   - `"List my installed TV apps"`
   - `"What's playing?"` / `"Clear background apps"` / `"Volume up 4 and mute"`
+- **Wake-on-LAN (Deep Sleep Power ON)**: Auto-detects your TV's MAC address when ADB connects and wakes sleeping TVs over Wi-Fi with UDP magic packets.
 - **Direct Phone → TV ADB (Zero PC Required)**:
   - **Now Playing Media Titles & App State** (`dumpsys media_session`)
   - **TV RAM Monitor & Background App Cleaner** (force-stop unused apps while protecting TV launchers & VPNs)
@@ -19,7 +33,7 @@ A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to
 - **Smart Tailscale Auto-Switch (Optional Remote Access)**:
   - Automatically detects if Tailscale (`100.64.0.0/10`) is active on your phone and lets you save your TV's Tailscale IP for controlling your TV over 5G from anywhere without a PC.
 - **In-App OTA Updates (GitHub Releases)**:
-  - Automatically checks your GitHub Releases on launch, notifies users with an in-app update banner + release notes dialog, and downloads/installs new `.apk` builds directly inside the app.
+  - Automatically checks GitHub Releases on startup, app resume (`ON_RESUME`), and periodic background checks, notifies users with an in-app 1-tap **Install** banner + progress bar, and installs consistently signed updates seamlessly.
 
 ---
 

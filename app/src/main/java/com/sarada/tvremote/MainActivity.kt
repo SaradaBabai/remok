@@ -1,9 +1,12 @@
 package com.sarada.tvremote
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -73,6 +76,7 @@ import com.sarada.tvremote.direct.DirectTvState
 import com.sarada.tvremote.direct.LocalChatEngine
 import com.sarada.tvremote.direct.LocalMediaCastServer
 import com.sarada.tvremote.direct.TailscaleHelper
+import com.sarada.tvremote.direct.WakeOnLan
 import com.sarada.tvremote.ui.theme.ExpressiveColors
 import com.sarada.tvremote.ui.theme.TVRemoteTheme
 import kotlinx.coroutines.delay
@@ -265,6 +269,7 @@ private fun TvRemoteApp(
     var showOtaDialog by remember { mutableStateOf(false) }
     var otaDismissed by remember { mutableStateOf(false) }
     var lastOtaCheckMs by remember { mutableLongStateOf(0L) }
+    var wolMacInput by remember { mutableStateOf(WakeOnLan.savedMac(context)) }
 
     fun checkOtaSilently(force: Boolean = false) {
         if (OtaUpdater.savedRepo(context).isBlank()) return
@@ -328,9 +333,9 @@ private fun TvRemoteApp(
     // Effective unified TV display state
     val effectiveTvState = if (useDirect) directState.state else (pcStatus?.state ?: "disconnected")
     val effectiveTvName = if (useDirect) {
-        directState.tvName ?: pcStatus?.tvName ?: "TV Remote"
+        directState.tvName ?: pcStatus?.tvName ?: "Remok TV"
     } else {
-        pcStatus?.tvName ?: directState.tvName ?: "TV Remote"
+        pcStatus?.tvName ?: directState.tvName ?: "Remok TV"
     }
     val effectiveHost = if (useDirect) directState.host else pcStatus?.host
     val effectiveIsOn = if (useDirect) directState.isOn else pcStatus?.isOn
@@ -430,6 +435,12 @@ private fun TvRemoteApp(
         if (curAdb.connected) {
             if (api.tailscaleTvIp.isNullOrBlank()) {
                 directAdb.detectRemoteTailscaleIp()?.let { api.tailscaleTvIp = it }
+            }
+            if (WakeOnLan.savedMac(context).isBlank()) {
+                directAdb.detectTvMacAddress()?.let { mac ->
+                    val saved = WakeOnLan.saveMac(context, mac)
+                    if (saved.isNotBlank()) wolMacInput = saved
+                }
             }
             try {
                 val det = directAdb.getTvDetails(directState.currentApp)
@@ -564,11 +575,81 @@ private fun TvRemoteApp(
         while (true) {
             delay(3500)
             refreshStatus()
-            if (currentTab == NavTab.Settings) refreshDetails()
+            if (currentTab == NavTab.Settings) {
+                refreshDetails()
+            } else if (currentTab == NavTab.Remote && ticks % 4 == 0 && (directAdb.state.value.connected || pcOnline)) {
+                refreshDetails()
+            }
             ticks++
-            if (ticks % 13 == 0) {
+            if (ticks % 85 == 0) {
                 checkOtaSilently(force = false)
             }
+        }
+    }
+
+    fun submitAiPrompt(prompt: String) {
+        chatMessages.add(ChatBubble(isUser = true, text = prompt))
+        scope.launch {
+            if ((!useDirect || demoMode) && pcOnline) {
+                try {
+                    val res = api.sendChat(prompt, demoMode = demoMode)
+                    chatMessages.add(
+                        ChatBubble(
+                            isUser = false,
+                            text = res.reply,
+                            pendingPcAction = res.pendingPcAction,
+                            pendingPcLabel = res.pendingPcLabel,
+                            steps = res.steps,
+                            suggestions = res.suggestions,
+                        )
+                    )
+                    if (!demoMode) refreshStatus()
+                    return@launch
+                } catch (_: UnauthorizedException) {
+                    showPinLoginDialog = true
+                    return@launch
+                } catch (_: Exception) {
+                    pcOnline = false
+                }
+            }
+            try {
+                val res = LocalChatEngine.handle(prompt, directTv, installedApps, demoMode = demoMode, directAdb = directAdb)
+                chatMessages.add(
+                    ChatBubble(
+                        isUser = false,
+                        text = res.reply,
+                        steps = res.steps,
+                        suggestions = res.suggestions,
+                    )
+                )
+            } catch (e: Exception) {
+                chatMessages.add(ChatBubble(isUser = false, text = "Error: ${e.message}"))
+                if (!demoMode && directTv.state.value.state == "disconnected") showConnectDialog = true
+            }
+        }
+    }
+
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+            if (!spoken.isNullOrBlank()) {
+                currentTab = NavTab.Chat
+                submitAiPrompt(spoken)
+            }
+        }
+    }
+
+    fun launchVoiceCommand() {
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a Remok TV command...")
+            }
+            voiceLauncher.launch(intent)
+        } catch (_: Exception) {
+            currentTab = NavTab.Chat
+            infoBanner = "Voice recognizer unavailable on this device — type in Remok AI instead."
         }
     }
 
@@ -779,7 +860,9 @@ private fun TvRemoteApp(
                     },
                     tvState = if (isSearching) "searching" else effectiveTvState,
                     demoMode = demoMode,
-                    currentAppName = if (demoMode && effectiveTvState != "connected") "Demo Movie" else effectiveAppName,
+                    currentAppName = if (demoMode && effectiveTvState != "connected") "YouTube" else effectiveAppName,
+                    nowPlayingTitle = if (demoMode && effectiveTvState != "connected") "Naatu Naatu — Demo 4K" else tvDetails?.nowPlayingTitle,
+                    nowPlayingState = if (demoMode && effectiveTvState != "connected") "PLAYING" else tvDetails?.nowPlayingState,
                     pinnedApps = pinnedApps,
                     onTogglePin = { name, target ->
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -795,8 +878,29 @@ private fun TvRemoteApp(
                     onOpenAppsTab = { currentTab = NavTab.Apps },
                     onOpenChatTab = { currentTab = NavTab.Chat },
                     onOpenKeyboard = { showSmartKbdDialog = true },
+                    onVoiceCommand = { launchVoiceCommand() },
                     onPickCastFile = { mediaPicker.launch("*/*") },
-                    onKey = { code -> runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
+                    onKey = { code ->
+                        if (code == "KEYCODE_POWER" && effectiveTvState != "connected" && !demoMode) {
+                            val mac = WakeOnLan.savedMac(context)
+                            if (mac.isNotBlank()) {
+                                scope.launch {
+                                    try {
+                                        WakeOnLan.sendMagicPacket(mac, directTv.savedHost ?: effectiveHost)
+                                        infoBanner = "Sent Wake-on-LAN packet to TV ($mac)!"
+                                        delay(2000)
+                                        directTv.connectIfSaved()
+                                    } catch (e: Exception) {
+                                        errorBanner = e.message
+                                    }
+                                }
+                            } else {
+                                runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) })
+                            }
+                        } else {
+                            runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) })
+                        }
+                    },
                     onLaunch = { tgt ->
                         recordLocalHistory(context, tgt)
                         runTvAction(
@@ -846,47 +950,8 @@ private fun TvRemoteApp(
 
                 NavTab.Chat -> ChatScreen(
                     messages = chatMessages,
-                    onSend = { prompt ->
-                        chatMessages.add(ChatBubble(isUser = true, text = prompt))
-                        scope.launch {
-                            if ((!useDirect || demoMode) && pcOnline) {
-                                try {
-                                    val res = api.sendChat(prompt, demoMode = demoMode)
-                                    chatMessages.add(
-                                        ChatBubble(
-                                            isUser = false,
-                                            text = res.reply,
-                                            pendingPcAction = res.pendingPcAction,
-                                            pendingPcLabel = res.pendingPcLabel,
-                                            steps = res.steps,
-                                            suggestions = res.suggestions,
-                                        )
-                                    )
-                                    if (!demoMode) refreshStatus()
-                                    return@launch
-                                } catch (_: UnauthorizedException) {
-                                    showPinLoginDialog = true
-                                    return@launch
-                                } catch (_: Exception) {
-                                    pcOnline = false
-                                }
-                            }
-                            try {
-                                val res = LocalChatEngine.handle(prompt, directTv, installedApps, demoMode = demoMode, directAdb = directAdb)
-                                chatMessages.add(
-                                    ChatBubble(
-                                        isUser = false,
-                                        text = res.reply,
-                                        steps = res.steps,
-                                        suggestions = res.suggestions,
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                chatMessages.add(ChatBubble(isUser = false, text = "Error: ${e.message}"))
-                                if (!demoMode && directTv.state.value.state == "disconnected") showConnectDialog = true
-                            }
-                        }
-                    },
+                    onSend = { prompt -> submitAiPrompt(prompt) },
+                    onVoiceCommand = { launchVoiceCommand() },
                     onConfirmPcAction = { action ->
                         scope.launch {
                             try {
@@ -990,6 +1055,30 @@ private fun TvRemoteApp(
                         onOpenTailscale = {
                             if (!TailscaleHelper.openTailscaleApp(context)) {
                                 errorBanner = "Install Tailscale from Google Play Store for remote access outside Wi-Fi."
+                            }
+                        },
+                    )
+                    WakeOnLanCard(
+                        macInput = wolMacInput,
+                        onMacChange = { wolMacInput = it },
+                        onSaveMac = {
+                            val saved = WakeOnLan.saveMac(context, wolMacInput)
+                            wolMacInput = saved
+                            infoBanner = if (saved.isBlank()) "Cleared TV MAC address." else "Saved TV MAC for Wake-on-LAN: $saved"
+                        },
+                        onWakeTv = {
+                            scope.launch {
+                                try {
+                                    val saved = WakeOnLan.saveMac(context, wolMacInput)
+                                    if (saved.isBlank()) {
+                                        errorBanner = "Enter TV MAC address (e.g. AA:BB:CC:DD:EE:FF) or connect TV ADB once to auto-detect."
+                                    } else {
+                                        WakeOnLan.sendMagicPacket(saved, directTv.savedHost ?: effectiveHost)
+                                        infoBanner = "Wake-on-LAN magic packet sent to $saved!"
+                                    }
+                                } catch (e: Exception) {
+                                    errorBanner = "Wake-on-LAN failed: ${e.message}"
+                                }
                             }
                         },
                     )
@@ -1578,11 +1667,14 @@ private fun RemoteScreen(
     tvState: String,
     demoMode: Boolean,
     currentAppName: String?,
+    nowPlayingTitle: String?,
+    nowPlayingState: String?,
     pinnedApps: List<PinnedApp>,
     onTogglePin: (String, String) -> Unit,
     onOpenAppsTab: () -> Unit,
     onOpenChatTab: () -> Unit,
     onOpenKeyboard: () -> Unit,
+    onVoiceCommand: () -> Unit,
     onPickCastFile: () -> Unit,
     onKey: (String) -> Unit,
     onLaunch: (String) -> Unit,
@@ -1743,7 +1835,6 @@ private fun RemoteScreen(
                         RemoteSubTab.Touchpad -> {
                             var dragX by remember { mutableFloatStateOf(0f) }
                             var dragY by remember { mutableFloatStateOf(0f) }
-                            var fired by remember { mutableStateOf(false) }
 
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -1757,22 +1848,23 @@ private fun RemoteScreen(
                                         detectTapGestures(
                                             onTap = { onKey("KEYCODE_DPAD_CENTER") },
                                             onDoubleTap = { onKey("KEYCODE_BACK") },
+                                            onLongPress = { onKey("KEYCODE_MENU") },
                                         )
                                     }
                                     .pointerInput(Unit) {
                                         detectDragGestures(
-                                            onDragStart = { dragX = 0f; dragY = 0f; fired = false },
+                                            onDragStart = { dragX = 0f; dragY = 0f },
                                             onDrag = { change, amount ->
                                                 change.consume()
-                                                if (fired) return@detectDragGestures
                                                 dragX += amount.x; dragY += amount.y
-                                                if (abs(dragX) > 48f || abs(dragY) > 48f) {
-                                                    fired = true
+                                                if (abs(dragX) > 42f || abs(dragY) > 42f) {
                                                     if (abs(dragX) > abs(dragY)) {
                                                         onKey(if (dragX > 0f) "KEYCODE_DPAD_RIGHT" else "KEYCODE_DPAD_LEFT")
                                                     } else {
                                                         onKey(if (dragY > 0f) "KEYCODE_DPAD_DOWN" else "KEYCODE_DPAD_UP")
                                                     }
+                                                    dragX = 0f
+                                                    dragY = 0f
                                                 }
                                             },
                                         )
@@ -1782,7 +1874,7 @@ private fun RemoteScreen(
                                     Icon(Icons.Rounded.TouchApp, null, tint = ExpressiveColors.Cyan, modifier = Modifier.size(28.dp))
                                     Spacer(Modifier.height(4.dp))
                                     Text("Magic Touchpad", color = ExpressiveColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                    Text("Swipe • Tap OK\n2x Tap Back", color = ExpressiveColors.Muted, fontSize = 10.sp)
+                                    Text("Glide • Tap OK\n2x Back • Hold Menu", color = ExpressiveColors.Muted, fontSize = 10.sp)
                                 }
                             }
                         }
@@ -1946,21 +2038,33 @@ private fun RemoteScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val npTitle = nowPlayingTitle?.takeIf { it.isNotBlank() }
                 Text(
-                    if (!currentAppName.isNullOrBlank()) "CURRENTLY OPEN · TV" else "RECENTLY USED · STREAMING",
+                    when {
+                        npTitle != null && !nowPlayingState.isNullOrBlank() -> "${nowPlayingState.uppercase()} · ${(currentAppName ?: "MEDIA").uppercase()}"
+                        npTitle != null -> "NOW PLAYING · ${(currentAppName ?: "TV").uppercase()}"
+                        !currentAppName.isNullOrBlank() -> "CURRENTLY OPEN · TV"
+                        else -> "RECENTLY USED · STREAMING"
+                    },
                     color = Color(0xFFD2E7D5),
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
                 )
                 Text(
-                    currentAppName ?: "Make tonight a movie night.",
+                    npTitle ?: currentAppName ?: "Make tonight a movie night.",
                     color = ExpressiveColors.Text,
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (!isLiveOrDemo) "Connect to your Sony TV or enable Demo Mode." else "Your installed TV apps & favorites are one tap away.",
+                    when {
+                        npTitle != null && !currentAppName.isNullOrBlank() -> "Playing on $currentAppName"
+                        !isLiveOrDemo -> "Connect to your Android TV or enable Demo Mode."
+                        else -> "Your installed TV apps & favorites are one tap away."
+                    },
                     color = Color(0xFFC6D5C8),
                     fontSize = 11.sp,
                 )
@@ -2054,6 +2158,7 @@ private fun RemoteScreen(
                 listOf(
                     Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
                     Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
+                    Triple(Icons.Rounded.Mic, "Voice AI", onVoiceCommand),
                     Triple(Icons.Rounded.AutoAwesome, "Remok AI", onOpenChatTab),
                 ).forEach { (icon, label, action) ->
                     Column(
@@ -2274,7 +2379,7 @@ private fun AppsAndCastScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("All Installed TV Apps", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(
-                            if (installedAppsAdbConnected) "${installedApps.size} apps installed on Sony TV"
+                            if (installedAppsAdbConnected) "${installedApps.size} apps installed on Android TV"
                             else (installedAppsError ?: "Refresh to load apps installed on your TV"),
                             style = MaterialTheme.typography.bodySmall,
                             color = ExpressiveColors.Muted,
@@ -2298,7 +2403,7 @@ private fun AppsAndCastScreen(
                 if (installedAppsLoading) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp, color = ExpressiveColors.Teal)
-                        Text("Loading apps from Sony TV...", style = MaterialTheme.typography.bodySmall)
+                        Text("Loading apps from Android TV...", style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
                     val filtered = installedApps.filter {
@@ -2308,7 +2413,7 @@ private fun AppsAndCastScreen(
                     }
                     if (filtered.isEmpty()) {
                         Text(
-                            if (installedApps.isEmpty()) "No apps loaded yet. Tap Refresh above while PC is online."
+                            if (installedApps.isEmpty()) "No apps loaded yet. Connect TV ADB in Settings and tap Refresh."
                             else "No installed TV apps match \"$appQuery\".",
                             style = MaterialTheme.typography.bodySmall,
                             color = ExpressiveColors.Muted,
@@ -2429,6 +2534,7 @@ private fun RockerPill(
 private fun ChatScreen(
     messages: List<ChatBubble>,
     onSend: (String) -> Unit,
+    onVoiceCommand: () -> Unit,
     onConfirmPcAction: (String) -> Unit,
 ) {
     var input by remember { mutableStateOf("") }
@@ -2556,6 +2662,10 @@ private fun ChatScreen(
                 shape = RoundedCornerShape(22.dp),
                 modifier = Modifier.weight(1f),
             )
+            FilledTonalIconButton(
+                onClick = onVoiceCommand,
+                shape = CircleShape,
+            ) { Icon(Icons.Rounded.Mic, "Speak command", tint = ExpressiveColors.Teal) }
             FloatingActionButton(
                 onClick = {
                     if (input.isNotBlank()) {
@@ -2942,6 +3052,54 @@ private fun TailscaleCard(
                         modifier = Modifier.weight(1f),
                     ) { Text("Connect TV via Tailscale", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WakeOnLanCard(
+    macInput: String,
+    onMacChange: (String) -> Unit,
+    onSaveMac: () -> Unit,
+    onWakeTv: () -> Unit,
+) {
+    Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.PowerSettingsNew, null, tint = ExpressiveColors.Orange)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Wake-on-LAN (Deep Sleep Power ON)", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Wakes your TV over Wi-Fi even when remote sockets sleep. Auto-detected when TV ADB connects.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ExpressiveColors.Muted,
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = macInput,
+                    onValueChange = onMacChange,
+                    placeholder = { Text("TV MAC (e.g. AA:BB:CC:DD:EE:FF)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(onClick = onSaveMac, shape = RoundedCornerShape(14.dp)) {
+                    Text("Save")
+                }
+            }
+            Button(
+                onClick = onWakeTv,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Orange, contentColor = ExpressiveColors.TealTextOn),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Wake TV Now (WoL)", fontWeight = FontWeight.Bold)
             }
         }
     }
