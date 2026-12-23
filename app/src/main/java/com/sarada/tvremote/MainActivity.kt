@@ -55,6 +55,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -261,6 +264,50 @@ private fun TvRemoteApp(
     var otaProgress by remember { mutableStateOf(0f) }
     var showOtaDialog by remember { mutableStateOf(false) }
     var otaDismissed by remember { mutableStateOf(false) }
+    var lastOtaCheckMs by remember { mutableLongStateOf(0L) }
+
+    fun checkOtaSilently(force: Boolean = false) {
+        if (OtaUpdater.savedRepo(context).isBlank()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastOtaCheckMs < 15_000L) return
+        lastOtaCheckMs = now
+        scope.launch {
+            runCatching { OtaUpdater.checkLatestRelease(context) }
+                .onSuccess { rel ->
+                    if (rel.versionTag != otaInfo?.versionTag) otaDismissed = false
+                    otaInfo = rel
+                }
+        }
+    }
+
+    fun startQuickOtaInstall() {
+        val rel = otaInfo ?: return
+        val url = rel.apkDownloadUrl
+        if (url == null) {
+            uriHandler.openUri(rel.htmlUrl)
+            showOtaDialog = false
+            return
+        }
+        if (otaDownloading) return
+        scope.launch {
+            otaDownloading = true
+            otaProgress = 0f
+            try {
+                val launched = OtaUpdater.downloadAndInstallApk(context, url) { p ->
+                    otaProgress = p
+                }
+                if (!launched) {
+                    infoBanner = "Enable 'Allow from this source' in Android Settings, then tap Install again."
+                } else {
+                    showOtaDialog = false
+                }
+            } catch (e: Exception) {
+                errorBanner = "Update download failed: ${e.message}"
+            } finally {
+                otaDownloading = false
+            }
+        }
+    }
 
     val chatMessages = remember {
         mutableStateListOf(
@@ -495,22 +542,33 @@ private fun TvRemoteApp(
         }
     }
 
+    DisposableEffect(context) {
+        val owner = context as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                checkOtaSilently(force = false)
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
+    }
+
     LaunchedEffect(Unit) {
         directTv.startDiscovery()
         refreshStatus()
         if (pcOnline || !directTv.savedHost.isNullOrBlank()) {
             refreshInstalledApps()
         }
-        if (OtaUpdater.savedRepo(context).isNotBlank()) {
-            scope.launch {
-                runCatching { OtaUpdater.checkLatestRelease(context) }
-                    .onSuccess { rel -> otaInfo = rel }
-            }
-        }
+        checkOtaSilently(force = true)
+        var ticks = 0
         while (true) {
             delay(3500)
             refreshStatus()
             if (currentTab == NavTab.Settings) refreshDetails()
+            ticks++
+            if (ticks % 13 == 0) {
+                checkOtaSilently(force = false)
+            }
         }
     }
 
@@ -671,25 +729,39 @@ private fun TvRemoteApp(
                             .fillMaxWidth()
                             .padding(top = 8.dp)
                             .border(1.dp, ExpressiveColors.Teal.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
-                            .clickable { showOtaDialog = true },
+                            .clickable { if (!otaDownloading) showOtaDialog = true },
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Update Available: ${rel.versionTag}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = ExpressiveColors.Text)
-                                Text("Tap to view release notes & install update", fontSize = 11.sp, color = ExpressiveColors.Muted)
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Update Ready: ${rel.versionTag}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = ExpressiveColors.Text)
+                                    Text(
+                                        if (otaDownloading) "Downloading update... ${(otaProgress * 100).toInt()}%"
+                                        else "Tap Install for 1-tap instant update",
+                                        fontSize = 11.sp,
+                                        color = ExpressiveColors.Muted,
+                                    )
+                                }
+                                Button(
+                                    onClick = { startQuickOtaInstall() },
+                                    enabled = !otaDownloading,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                ) { Text(if (otaDownloading) "${(otaProgress * 100).toInt()}%" else "Install", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                                if (!otaDownloading) {
+                                    IconButton(onClick = { otaDismissed = true }, modifier = Modifier.size(26.dp)) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                                    }
+                                }
                             }
-                            FilledTonalButton(
-                                onClick = { showOtaDialog = true },
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) { Text("Update", fontSize = 11.sp) }
-                            IconButton(onClick = { otaDismissed = true }, modifier = Modifier.size(26.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                            if (otaDownloading) {
+                                LinearProgressIndicator(
+                                    progress = { otaProgress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                )
                             }
                         }
                     }
@@ -1199,32 +1271,7 @@ private fun TvRemoteApp(
             downloading = otaDownloading,
             progress = otaProgress,
             onDismiss = { if (!otaDownloading) showOtaDialog = false },
-            onDownloadAndInstall = {
-                val url = otaInfo?.apkDownloadUrl
-                if (url == null) {
-                    uriHandler.openUri(otaInfo?.htmlUrl ?: return@OtaUpdateDialog)
-                    showOtaDialog = false
-                    return@OtaUpdateDialog
-                }
-                scope.launch {
-                    otaDownloading = true
-                    otaProgress = 0f
-                    try {
-                        val launched = OtaUpdater.downloadAndInstallApk(context, url) { p ->
-                            otaProgress = p
-                        }
-                        if (!launched) {
-                            infoBanner = "Enable 'Allow from this source' in Android Settings, then tap Update again."
-                        } else {
-                            showOtaDialog = false
-                        }
-                    } catch (e: Exception) {
-                        errorBanner = "Update download failed: ${e.message}"
-                    } finally {
-                        otaDownloading = false
-                    }
-                }
-            },
+            onDownloadAndInstall = { startQuickOtaInstall() },
             onOpenBrowser = {
                 otaInfo?.htmlUrl?.let { uriHandler.openUri(it) }
             },

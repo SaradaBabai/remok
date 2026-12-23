@@ -81,9 +81,12 @@ object OtaUpdater {
             val url = URL("https://api.github.com/repos/$repo/releases/latest")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 7000
-                readTimeout = 10000
+                useCaches = false
+                connectTimeout = 5000
+                readTimeout = 8000
                 setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                setRequestProperty("Pragma", "no-cache")
                 setRequestProperty("User-Agent", "Remok-Android")
             }
             try {
@@ -148,8 +151,10 @@ object OtaUpdater {
         while (true) {
             conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
-                connectTimeout = 10000
-                readTimeout = 30000
+                useCaches = false
+                connectTimeout = 8000
+                readTimeout = 25000
+                setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("User-Agent", "Remok-Android")
             }
             val code = conn.responseCode
@@ -170,15 +175,21 @@ object OtaUpdater {
             }
             val total = conn.contentLengthLong.coerceAtLeast(1L)
             var downloaded = 0L
+            var lastReportedPct = -1
             conn.inputStream.use { inp ->
                 FileOutputStream(apkFile).use { out ->
-                    val buf = ByteArray(32 * 1024)
+                    val buf = ByteArray(64 * 1024)
                     while (true) {
                         val n = inp.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         downloaded += n
-                        onProgress((downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                        val frac = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        val pct = (frac * 100f).toInt()
+                        if (pct >= lastReportedPct + 2 || frac >= 1f) {
+                            lastReportedPct = pct
+                            onProgress(frac)
+                        }
                     }
                 }
             }
