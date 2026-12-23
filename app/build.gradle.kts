@@ -30,8 +30,8 @@ android {
         applicationId = "com.sarada.tvremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.9"
+        versionCode = 12
+        versionName = "2.10"
     }
 
     signingConfigs {

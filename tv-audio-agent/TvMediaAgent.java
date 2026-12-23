@@ -26,6 +26,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lightweight ADB shell media agent (`remok-agent.dex`) for Android TVs:
@@ -160,7 +162,7 @@ public class TvMediaAgent {
                 return;
             }
 
-            OutputStream out = System.out;
+            final OutputStream out = System.out;
             ByteBuffer hdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
             hdr.put((byte) 'R').put((byte) 'M').put((byte) 'K').put((byte) 'J');
             hdr.putInt(outW);
@@ -170,35 +172,23 @@ public class TvMediaAgent {
             out.write(hdr.array());
             out.flush();
 
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
-            ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+            final ArrayBlockingQueue<Bitmap> frameQueue = new ArrayBlockingQueue<>(2);
+            final boolean[] running = {true};
+            final Throwable[] encError = {null};
 
-            while (true) {
-                Bitmap hwBmp = null;
-                Object shb = null;
+            Thread encThread = new Thread(() -> {
                 try {
-                    if (capDisplay != null) {
-                        Object b = bCtor.newInstance(token);
-                        bSetSize.invoke(b, outW, outH);
-                        Object dca = bBuild.invoke(b);
-                        shb = capDisplay.invoke(null, dca);
-                        if (shb != null) {
-                            hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
-                        }
-                    } else if (legacyScreenshot != null) {
-                        hwBmp = (Bitmap) legacyScreenshot.invoke(null, new Rect(0, 0, srcW, srcH), outW, outH, 0);
-                    }
-
-                    if (hwBmp != null) {
-                        Bitmap swBmp = (Build.VERSION.SDK_INT >= 26 && hwBmp.getConfig() == Bitmap.Config.HARDWARE)
-                                ? hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                : hwBmp;
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(49152);
+                ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+                while (running[0] || !frameQueue.isEmpty()) {
+                    try {
+                        Bitmap b = frameQueue.poll(30, TimeUnit.MILLISECONDS);
+                        if (b == null) continue;
                         baos.reset();
-                        swBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos);
-                        if (swBmp != hwBmp) swBmp.recycle();
-                        hwBmp.recycle();
-                        hwBmp = null;
-
+                        b.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                        b.recycle();
                         byte[] jpeg = baos.toByteArray();
                         if (jpeg.length > 0) {
                             lenBuf.clear();
@@ -207,16 +197,61 @@ public class TvMediaAgent {
                             out.write(jpeg);
                             out.flush();
                         }
-                    }
-                } finally {
-                    if (hwBmp != null) {
-                        try { hwBmp.recycle(); } catch (Throwable ignored) {}
-                    }
-                    if (shb != null) {
-                        try { shb.getClass().getMethod("close").invoke(shb); } catch (Throwable ignored) {}
+                    } catch (Throwable t) {
+                        encError[0] = t;
+                        running[0] = false;
+                        break;
                     }
                 }
-                Thread.sleep(interval);
+            }, "remok-lite-enc");
+            encThread.start();
+
+            try {
+                while (running[0] && encError[0] == null) {
+                    Bitmap hwBmp = null;
+                    Object shb = null;
+                    try {
+                        if (capDisplay != null) {
+                            Object b = bCtor.newInstance(token);
+                            bSetSize.invoke(b, outW, outH);
+                            Object dca = bBuild.invoke(b);
+                            shb = capDisplay.invoke(null, dca);
+                            if (shb != null) {
+                                hwBmp = (Bitmap) shb.getClass().getMethod("asBitmap").invoke(shb);
+                            }
+                        } else if (legacyScreenshot != null) {
+                            hwBmp = (Bitmap) legacyScreenshot.invoke(null, new Rect(0, 0, srcW, srcH), outW, outH, 0);
+                        }
+
+                        if (hwBmp != null) {
+                            Bitmap swBmp = (Build.VERSION.SDK_INT >= 26 && hwBmp.getConfig() == Bitmap.Config.HARDWARE)
+                                    ? hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    : hwBmp;
+                            if (swBmp != hwBmp) hwBmp.recycle();
+                            hwBmp = null;
+                            if (!frameQueue.offer(swBmp)) {
+                                Bitmap dropped = frameQueue.poll();
+                                if (dropped != null) dropped.recycle();
+                                if (!frameQueue.offer(swBmp)) swBmp.recycle();
+                            }
+                        }
+                    } finally {
+                        if (hwBmp != null) {
+                            try { hwBmp.recycle(); } catch (Throwable ignored) {}
+                        }
+                        if (shb != null) {
+                            try { shb.getClass().getMethod("close").invoke(shb); } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (interval > 0) Thread.sleep(interval);
+                }
+            } finally {
+                running[0] = false;
+                try { encThread.join(500); } catch (Throwable ignored) {}
+                Bitmap rem;
+                while ((rem = frameQueue.poll()) != null) {
+                    try { rem.recycle(); } catch (Throwable ignored) {}
+                }
             }
         } catch (Throwable t) {
             try {
@@ -266,6 +301,7 @@ public class TvMediaAgent {
             });
 
             for (String encName : encoderNames) {
+                boolean isSw = encName.startsWith("c2.android") || encName.startsWith("OMX.google");
                 MediaCodec candidate = null;
                 try {
                     candidate = MediaCodec.createByCodecName(encName);
@@ -274,10 +310,15 @@ public class TvMediaAgent {
                     mf.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
                     mf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
                     mf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-                    mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80000L);
-                    mf.setInteger(MediaFormat.KEY_PRIORITY, 1);
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        mf.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                    if (!isSw) {
+                        // Hardware encoders like OMX.MTK reject KEY_MAX_B_FRAMES / KEY_LOW_LATENCY; Baseline+Level3.1 starts cleanly
+                        mf.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+                        mf.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31);
+                    } else {
+                        mf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80000L);
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            mf.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                        }
                     }
                     candidate.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = candidate.createInputSurface();

@@ -39,10 +39,10 @@ enum class MirrorQuality(
     val jpegQuality: Int = 60,
     val sleepMs: Int = 45,
 ) {
-    SAFE("TV Safe", 576, 324, 0, 12, true, 60, 45),
-    CRISP("480p Safe", 854, 480, 0, 10, true, 66, 65),
-    LOW("360p H.264", 640, 360, 520_000, 15, false),
-    MEDIUM("480p H.264", 854, 480, 1_100_000, 20, false),
+    SAFE("TV Safe", 512, 288, 0, 15, true, 56, 8),
+    CRISP("480p Safe", 768, 432, 0, 12, true, 62, 16),
+    LOW("360p H.264", 640, 360, 650_000, 20, false),
+    MEDIUM("480p H.264", 848, 480, 1_200_000, 24, false),
     HIGH("720p H.264", 1280, 720, 2_200_000, 24, false),
 }
 
@@ -84,6 +84,9 @@ class TvMirrorEngine(
 
     @Volatile private var targetSurface: Surface? = null
     @Volatile private var codec: MediaCodec? = null
+    @Volatile private var lastSurfaceBitmap: android.graphics.Bitmap? = null
+    private val bitmapLock = Any()
+    private val surfacePaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
     @Volatile private var userQuality: MirrorQuality = MirrorQuality.SAFE
     @Volatile private var activeTier: MirrorQuality = MirrorQuality.SAFE
     @Volatile private var isPaused: Boolean = false
@@ -104,7 +107,36 @@ class TvMirrorEngine(
             } catch (_: Exception) {
                 restartVideoSignal = true
             }
+        } else if (c == null && surface != null && surface.isValid) {
+            synchronized(bitmapLock) {
+                lastSurfaceBitmap?.let { bmp ->
+                    if (!bmp.isRecycled) drawBitmapToSurface(surface, bmp)
+                }
+            }
         }
+    }
+
+    private fun drawBitmapToSurface(surf: Surface, bmp: android.graphics.Bitmap) {
+        if (!surf.isValid || bmp.isRecycled) return
+        try {
+            val canvas = surf.lockHardwareCanvas() ?: return
+            try {
+                canvas.drawColor(android.graphics.Color.BLACK)
+                val cw = canvas.width.toFloat()
+                val ch = canvas.height.toFloat()
+                val bw = bmp.width.toFloat().coerceAtLeast(1f)
+                val bh = bmp.height.toFloat().coerceAtLeast(1f)
+                val scale = minOf(cw / bw, ch / bh)
+                val dw = bw * scale
+                val dh = bh * scale
+                val left = (cw - dw) / 2f
+                val top = (ch - dh) / 2f
+                val dst = android.graphics.RectF(left, top, left + dw, top + dh)
+                canvas.drawBitmap(bmp, null, dst, surfacePaint)
+            } finally {
+                surf.unlockCanvasAndPost(canvas)
+            }
+        } catch (_: Exception) {}
     }
 
     fun setQualityPreference(q: MirrorQuality) {
@@ -592,10 +624,23 @@ class TvMirrorEngine(
 
                 if (latestJpeg != null) {
                     val bmp = withContext(Dispatchers.Default) {
-                        BitmapFactory.decodeByteArray(latestJpeg, 0, latestJpeg.size)?.asImageBitmap()
+                        BitmapFactory.decodeByteArray(latestJpeg, 0, latestJpeg.size)
                     }
                     if (bmp != null) {
-                        _fallbackBitmap.value = bmp
+                        val surf = targetSurface
+                        synchronized(bitmapLock) {
+                            val prev = lastSurfaceBitmap
+                            lastSurfaceBitmap = bmp
+                            if (surf != null && surf.isValid) {
+                                drawBitmapToSurface(surf, bmp)
+                                _fallbackBitmap.value = null
+                            } else {
+                                _fallbackBitmap.value = bmp.asImageBitmap()
+                            }
+                            if (prev != null && prev !== bmp && !prev.isRecycled) {
+                                prev.recycle()
+                            }
+                        }
                         val nowMs = System.currentTimeMillis()
                         val gap = (nowMs - lastFrameMs).toInt().coerceIn(20, 1500)
                         lastFrameMs = nowMs
