@@ -18,6 +18,7 @@ A standalone Android app built with **Kotlin + Jetpack Compose (Material 3)** to
 
 - **Remok Ergonomic Remote Control**: Sleek dark UI with **D-Pad**, **Keypad (`123`)**, **Continuous Magic Touchpad** (`Glide • Tap OK • 2x Back • Hold Menu`), **Quick More Keys**, flanking **Volume / Channel** rockers, thumb-zone **Back / Home / Menu** bar, **Media Transport**, and **Color Keys** (`Red`, `Green`, `Yellow`, `Blue`).
 - **Live Home Now Playing**: Displays live currently playing video/song titles and app state right on the home screen card.
+- **Live TV Screen Mirror (Phone Preview via ADB)**: Watch your Android TV screen live inside Remok (works over Wi-Fi and 5G Tailscale without extra TV apps, with built-in mini remote controls; DRM-protected apps like Netflix show a blank frame due to Android TV hardware DRM).
 - **Demo Mode**: Preview and test the full remote UI and Remok AI before connecting a TV.
 - **Custom Remok AI Chat + Voice Mic**: Speak with Android Speech-to-Text (`Mic`) or type multi-step natural-language TV tasks (and Telugu-English shorthand like `play`, `penchu`, `thagginchu`, `lo`, `chesi`):
   - `"Open YouTube and play Naatu Naatu"`

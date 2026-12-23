@@ -3,10 +3,12 @@ package com.sarada.tvremote
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.speech.RecognizerIntent
+import androidx.compose.foundation.Image
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -51,7 +53,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -69,6 +74,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.sarada.tvremote.data.*
 import com.sarada.tvremote.direct.DirectAdbClient
 import com.sarada.tvremote.direct.DirectTvClient
@@ -79,8 +86,10 @@ import com.sarada.tvremote.direct.TailscaleHelper
 import com.sarada.tvremote.direct.WakeOnLan
 import com.sarada.tvremote.ui.theme.ExpressiveColors
 import com.sarada.tvremote.ui.theme.TVRemoteTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import org.json.JSONArray
 import org.json.JSONObject
@@ -257,6 +266,7 @@ private fun TvRemoteApp(
     var showNumpadDialog by remember { mutableStateOf(false) }
     var showSmartKbdDialog by remember { mutableStateOf(false) }
     var showPinLoginDialog by remember { mutableStateOf(false) }
+    var showMirrorDialog by remember { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     var showServerDialog by remember { mutableStateOf(false) }
     var pendingPcConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -881,6 +891,7 @@ private fun TvRemoteApp(
                     onOpenAppsTab = { currentTab = NavTab.Apps },
                     onOpenChatTab = { currentTab = NavTab.Chat },
                     onOpenKeyboard = { showSmartKbdDialog = true },
+                    onOpenMirror = { showMirrorDialog = true },
                     onVoiceCommand = { launchVoiceCommand() },
                     onPickCastFile = { mediaPicker.launch("*/*") },
                     onKey = { code ->
@@ -1237,6 +1248,39 @@ private fun TvRemoteApp(
                 }
             },
             confirmButton = { TextButton(onClick = { showHdmiDialog = false }) { Text("Close") } },
+        )
+    }
+
+    if (showMirrorDialog) {
+        TvMirrorDialog(
+            demoMode = demoMode,
+            tvName = effectiveTvName,
+            adbConnected = directAdbState.connected,
+            onFetchFrame = {
+                if (demoMode && effectiveTvState != "connected") {
+                    null
+                } else {
+                    if (!directAdb.state.value.connected) {
+                        val h = directState.host
+                            ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+                            ?: directTv.savedHost
+                            ?: effectiveHost
+                        if (h.isNullOrBlank()) throw Exception("Connect to your TV first to mirror screen.")
+                        val st = directAdb.connect(h)
+                        if (!st.connected) throw Exception(st.error ?: "Connect TV ADB in Settings first to view TV screen.")
+                    }
+                    val png = directAdb.captureScreenPng()
+                    if (png.isEmpty()) {
+                        throw Exception("Protected (DRM) content or blank frame — Netflix/Prime/Hotstar block screen capture on Android TV.")
+                    }
+                    withContext(Dispatchers.Default) {
+                        val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                        BitmapFactory.decodeByteArray(png, 0, png.size, opts)?.asImageBitmap()
+                    } ?: throw Exception("Could not decode TV frame.")
+                }
+            },
+            onKey = { code -> runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
+            onDismiss = { showMirrorDialog = false },
         )
     }
 
@@ -1645,6 +1689,7 @@ private fun RemoteScreen(
     onOpenAppsTab: () -> Unit,
     onOpenChatTab: () -> Unit,
     onOpenKeyboard: () -> Unit,
+    onOpenMirror: () -> Unit,
     onVoiceCommand: () -> Unit,
     onPickCastFile: () -> Unit,
     onKey: (String) -> Unit,
@@ -2040,14 +2085,26 @@ private fun RemoteScreen(
                     fontSize = 11.sp,
                 )
                 Spacer(Modifier.height(4.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(ExpressiveColors.Teal)
-                        .clickable { onOpenAppsTab() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Text("OPEN ENTERTAINMENT", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(ExpressiveColors.Teal)
+                            .clickable { onOpenMirror() }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("WATCH LIVE", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color(0xFF232B27))
+                            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(9.dp))
+                            .clickable { onOpenAppsTab() }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("ALL APPS", color = ExpressiveColors.Text, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -2125,27 +2182,31 @@ private fun RemoteScreen(
                 Text("Quick tools", color = ExpressiveColors.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Text("For your TV", color = ExpressiveColors.Muted, fontSize = 10.sp)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf(
-                    Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
-                    Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
-                    Triple(Icons.Rounded.Mic, "Voice AI", onVoiceCommand),
-                    Triple(Icons.Rounded.AutoAwesome, "Remok AI", onOpenChatTab),
-                ).forEach { (icon, label, action) ->
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(ExpressiveColors.DialBottom)
-                            .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
-                            .clickable { action() }
-                            .padding(vertical = 12.dp, horizontal = 4.dp),
-                    ) {
-                        Icon(icon, contentDescription = label, tint = ExpressiveColors.Cyan, modifier = Modifier.size(19.dp))
-                        Spacer(Modifier.height(5.dp))
-                        Text(label, color = Color(0xFFD4DCD2), fontSize = 10.sp, maxLines = 1)
+            listOf(
+                Triple(Icons.Rounded.Visibility, "TV Mirror", onOpenMirror),
+                Triple(Icons.Rounded.Cast, "Cast media", onPickCastFile),
+                Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
+                Triple(Icons.Rounded.Mic, "Voice AI", onVoiceCommand),
+                Triple(Icons.Rounded.AutoAwesome, "Remok AI", onOpenChatTab),
+                Triple(Icons.AutoMirrored.Rounded.VolumeOff, "Mute TV") { onKey("KEYCODE_MUTE") },
+            ).chunked(3).forEach { rowTools ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    rowTools.forEach { (icon, label, action) ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(ExpressiveColors.DialBottom)
+                                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
+                                .clickable { action() }
+                                .padding(vertical = 12.dp, horizontal = 4.dp),
+                        ) {
+                            Icon(icon, contentDescription = label, tint = ExpressiveColors.Cyan, modifier = Modifier.size(19.dp))
+                            Spacer(Modifier.height(5.dp))
+                            Text(label, color = Color(0xFFD4DCD2), fontSize = 10.sp, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -3230,4 +3291,206 @@ private fun OtaUpdateDialog(
             }
         },
     )
+}
+
+@Composable
+private fun TvMirrorDialog(
+    demoMode: Boolean,
+    tvName: String,
+    adbConnected: Boolean,
+    onFetchFrame: suspend () -> ImageBitmap?,
+    onKey: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var mirrorErr by remember { mutableStateOf<String?>(null) }
+    var autoRefresh by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var snapCount by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun pullOnce() {
+        busy = true
+        try {
+            val bmp = onFetchFrame()
+            if (bmp != null) {
+                frame = bmp
+                mirrorErr = null
+                snapCount++
+            }
+        } catch (e: Exception) {
+            mirrorErr = e.message
+        } finally {
+            busy = false
+        }
+    }
+
+    LaunchedEffect(autoRefresh, demoMode) {
+        if (demoMode) {
+            mirrorErr = null
+            return@LaunchedEffect
+        }
+        while (autoRefresh) {
+            pullOnce()
+            delay(450)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = ExpressiveColors.Panel),
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(24.dp)),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Visibility, null, tint = ExpressiveColors.Teal)
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Live TV Mirror", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(
+                            when {
+                                demoMode -> "Demo Preview • Connect TV ADB for live feed"
+                                !adbConnected -> "$tvName • Connecting ADB..."
+                                autoRefresh -> "$tvName • Live (~1s refresh • Video only)"
+                                else -> "$tvName • Paused"
+                            },
+                            fontSize = 11.sp,
+                            color = ExpressiveColors.Muted,
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, "Close")
+                    }
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF0A0E0D))
+                        .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(16.dp)),
+                ) {
+                    val bmp = frame
+                    when {
+                        bmp != null -> {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = "TV Live Screen",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        demoMode -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(16.dp),
+                            ) {
+                                Icon(Icons.Rounded.Tv, null, tint = ExpressiveColors.Teal, modifier = Modifier.size(36.dp))
+                                Text("YouTube • Naatu Naatu (Demo)", fontWeight = FontWeight.Bold, color = ExpressiveColors.Text)
+                                Text(
+                                    "Live ADB Mirror streams your TV screen frames directly over Wi-Fi or 5G Tailscale.",
+                                    fontSize = 11.sp,
+                                    color = ExpressiveColors.Muted,
+                                )
+                            }
+                        }
+                        else -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(16.dp),
+                            ) {
+                                CircularProgressIndicator(color = ExpressiveColors.Teal, modifier = Modifier.size(26.dp))
+                                Text(mirrorErr ?: "Capturing TV screen...", fontSize = 12.sp, color = ExpressiveColors.Muted)
+                            }
+                        }
+                    }
+                    if (busy && bmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(ExpressiveColors.Teal),
+                        )
+                    }
+                }
+
+                if (mirrorErr != null && frame != null) {
+                    Text(mirrorErr!!, color = ExpressiveColors.Orange, fontSize = 11.sp)
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { autoRefresh = !autoRefresh },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (autoRefresh) ExpressiveColors.Coral else ExpressiveColors.Teal,
+                            contentColor = if (autoRefresh) Color.White else ExpressiveColors.TealTextOn,
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(if (autoRefresh) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (autoRefresh) "Pause Live" else "Resume Live", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    FilledTonalButton(
+                        onClick = { scope.launch { pullOnce() } },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Snap Frame", fontSize = 12.sp)
+                    }
+                }
+
+                // Compact Remote Controls below TV preview
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        "Back" to "KEYCODE_BACK",
+                        "◀" to "KEYCODE_DPAD_LEFT",
+                        "OK" to "KEYCODE_DPAD_CENTER",
+                        "▶" to "KEYCODE_DPAD_RIGHT",
+                        "Home" to "KEYCODE_HOME",
+                    ).forEach { (lbl, code) ->
+                        FilledTonalButton(
+                            onClick = { onKey(code) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text(lbl, fontSize = 11.sp, maxLines = 1) }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        "▲" to "KEYCODE_DPAD_UP",
+                        "▼" to "KEYCODE_DPAD_DOWN",
+                        "⏯" to "KEYCODE_MEDIA_PLAY_PAUSE",
+                        "Vol-" to "KEYCODE_VOLUME_DOWN",
+                        "Vol+" to "KEYCODE_VOLUME_UP",
+                    ).forEach { (lbl, code) ->
+                        FilledTonalButton(
+                            onClick = { onKey(code) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) { Text(lbl, fontSize = 11.sp, maxLines = 1) }
+                    }
+                }
+            }
+        }
+    }
 }

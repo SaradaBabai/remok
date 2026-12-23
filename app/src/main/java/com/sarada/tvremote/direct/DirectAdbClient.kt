@@ -309,7 +309,7 @@ class DirectAdbClient(context: Context) {
         }
     }
 
-    private suspend fun shell(cmd: String): String = ioMutex.withLock {
+    private suspend fun shellRaw(cmd: String): ByteArray = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             val inp = input ?: throw Exception("Direct TV ADB not connected")
             val out = output ?: throw Exception("Direct TV ADB not connected")
@@ -333,13 +333,16 @@ class DirectAdbClient(context: Context) {
                     }
                 }
             }
-            bytes.toString(Charsets.UTF_8.name())
+            bytes.toByteArray()
         }
     }
 
-    private suspend fun safeShell(cmd: String): String {
+    private suspend fun shell(cmd: String): String =
+        shellRaw(cmd).toString(Charsets.UTF_8)
+
+    private suspend fun safeShellRaw(cmd: String): ByteArray {
         return try {
-            shell(cmd)
+            shellRaw(cmd)
         } catch (e: Exception) {
             val target = _state.value.target
             if (!target.isNullOrBlank() && ':' in target) {
@@ -347,11 +350,14 @@ class DirectAdbClient(context: Context) {
                 closeSocketQuiet()
                 _state.value = _state.value.copy(connected = false)
                 val re = connect(h, p.toIntOrNull() ?: 5555)
-                if (re.connected) return shell(cmd)
+                if (re.connected) return shellRaw(cmd)
             }
             throw e
         }
     }
+
+    private suspend fun safeShell(cmd: String): String =
+        safeShellRaw(cmd).toString(Charsets.UTF_8)
 
     suspend fun getTvDetails(foregroundPkg: String?): TvDetails {
         val memOut = safeShell("cat /proc/meminfo | head -n 5")
@@ -531,5 +537,17 @@ class DirectAdbClient(context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    suspend fun captureScreenPng(): ByteArray {
+        val raw = safeShellRaw("screencap -p")
+        val magic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val limit = minOf(raw.size - 4, 64)
+        for (i in 0..limit) {
+            if (raw[i] == magic[0] && raw[i + 1] == magic[1] && raw[i + 2] == magic[2] && raw[i + 3] == magic[3]) {
+                return if (i == 0) raw else raw.copyOfRange(i, raw.size)
+            }
+        }
+        return ByteArray(0)
     }
 }
