@@ -6,12 +6,19 @@ import com.sarada.tvremote.data.AppHistoryEntry
 import com.sarada.tvremote.data.BackgroundApp
 import com.sarada.tvremote.data.InstalledTvApp
 import com.sarada.tvremote.data.TvDetails
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -549,5 +556,198 @@ class DirectAdbClient(context: Context) {
             }
         }
         return ByteArray(0)
+    }
+
+    /**
+     * Opens a dedicated multiplexed ADB TCP session using the already-saved RSA-2048 keypair,
+     * allowing concurrent H.264 video, live PCM audio, and ADB sync without blocking remote keys.
+     */
+    suspend fun openDedicatedMultiplexSession(host: String, port: Int = 5555): AdbMultiplexSession =
+        withContext(Dispatchers.IO) {
+            val cleanHost = host.trim()
+            if (cleanHost.isEmpty()) throw Exception("No TV IP provided")
+            val sock = Socket()
+            sock.connect(InetSocketAddress(cleanHost, port), 5000)
+            sock.tcpNoDelay = true
+            sock.soTimeout = 15000
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+            val (priv, pub) = getOrCreateKeyPair()
+            writePacket(out, A_CNXN, ADB_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
+
+            var sentPub = false
+            while (true) {
+                val pkt = readPacket(inp)
+                when (pkt.cmd) {
+                    A_CNXN -> {
+                        sock.soTimeout = 0 // Reader loop handles long-lived streams
+                        return@withContext AdbMultiplexSession(sock, inp, out)
+                    }
+                    A_AUTH -> {
+                        if (pkt.arg0 == AUTH_TOKEN) {
+                            if (!sentPub) {
+                                sentPub = true
+                                writePacket(out, A_AUTH, AUTH_SIGNATURE, 0, signToken(priv, pkt.data))
+                            } else {
+                                writePacket(out, A_AUTH, AUTH_RSAPUBLICKEY, 0, formatAdbPublicKey(pub))
+                            }
+                        } else {
+                            throw Exception("ADB auth error ${pkt.arg0}")
+                        }
+                    }
+                    else -> throw Exception("Unexpected ADB handshake reply ${pkt.cmd}")
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw Exception("ADB handshake interrupted")
+        }
+
+    inner class AdbStream(
+        val localId: Int,
+        @Volatile var remoteId: Int,
+        val ready: Channel<Boolean>,
+        val incoming: Channel<ByteArray>,
+        private val sendWrite: suspend (Int, Int, ByteArray) -> Unit,
+        private val sendClose: suspend (Int, Int) -> Unit,
+    ) {
+        suspend fun write(bytes: ByteArray) {
+            sendWrite(localId, remoteId, bytes)
+        }
+
+        suspend fun close() {
+            sendClose(localId, remoteId)
+        }
+    }
+
+    inner class AdbMultiplexSession(
+        private val sock: Socket,
+        private val inp: InputStream,
+        private val out: OutputStream,
+    ) {
+        private val writeMutex = Mutex()
+        private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        private val streams = java.util.concurrent.ConcurrentHashMap<Int, AdbStream>()
+        private var nextLocalId = 200
+        @Volatile var closed = false
+            private set
+
+        private val readerJob: Job = scope.launch {
+            try {
+                while (!closed) {
+                    val pkt = readPacket(inp)
+                    val s = streams[pkt.arg1] ?: continue
+                    when (pkt.cmd) {
+                        A_OKAY -> {
+                            if (s.remoteId == 0) {
+                                s.remoteId = pkt.arg0
+                                s.ready.trySend(true)
+                            }
+                        }
+                        A_WRTE -> {
+                            if (s.remoteId == 0) s.remoteId = pkt.arg0
+                            if (pkt.data.isNotEmpty()) {
+                                s.incoming.trySend(pkt.data)
+                            }
+                            writeMutex.withLock {
+                                if (!closed) writePacket(out, A_OKAY, s.localId, s.remoteId)
+                            }
+                        }
+                        A_CLSE -> {
+                            streams.remove(s.localId)
+                            s.ready.trySend(false)
+                            s.incoming.close()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                close()
+            }
+        }
+
+        suspend fun openStream(service: String): AdbStream {
+            if (closed) throw Exception("ADB stream session closed")
+            val lid = synchronized(this) { nextLocalId++ }
+            val ready = Channel<Boolean>(1)
+            val incoming = Channel<ByteArray>(capacity = 256)
+            val stream = AdbStream(
+                localId = lid,
+                remoteId = 0,
+                ready = ready,
+                incoming = incoming,
+                sendWrite = { l, r, data ->
+                    writeMutex.withLock {
+                        if (!closed && r != 0) writePacket(out, A_WRTE, l, r, data)
+                    }
+                },
+                sendClose = { l, r ->
+                    streams.remove(l)
+                    incoming.close()
+                    writeMutex.withLock {
+                        if (!closed && r != 0) {
+                            try { writePacket(out, A_CLSE, l, r) } catch (_: Exception) {}
+                        }
+                    }
+                },
+            )
+            streams[lid] = stream
+            writeMutex.withLock {
+                writePacket(out, A_OPEN, lid, 0, "$service\u0000".toByteArray(Charsets.UTF_8))
+            }
+            val ok = withTimeoutOrNull(5000L) { ready.receive() } ?: false
+            if (!ok || stream.remoteId == 0) {
+                streams.remove(lid)
+                incoming.close()
+                throw Exception("TV rejected stream: $service")
+            }
+            return stream
+        }
+
+        suspend fun pushFileViaSync(remotePath: String, data: ByteArray) {
+            val s = openStream("sync:")
+            try {
+                val spec = "$remotePath,0644".toByteArray(Charsets.UTF_8)
+                val sendHdr = ByteBuffer.allocate(8 + spec.size).order(ByteOrder.LITTLE_ENDIAN)
+                sendHdr.put("SEND".toByteArray(Charsets.US_ASCII))
+                sendHdr.putInt(spec.size)
+                sendHdr.put(spec)
+                s.write(sendHdr.array())
+
+                var off = 0
+                while (off < data.size) {
+                    val chunkLen = minOf(32768, data.size - off)
+                    val pkt = ByteBuffer.allocate(8 + chunkLen).order(ByteOrder.LITTLE_ENDIAN)
+                    pkt.put("DATA".toByteArray(Charsets.US_ASCII))
+                    pkt.putInt(chunkLen)
+                    pkt.put(data, off, chunkLen)
+                    s.write(pkt.array())
+                    off += chunkLen
+                }
+
+                val done = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                done.put("DONE".toByteArray(Charsets.US_ASCII))
+                done.putInt((System.currentTimeMillis() / 1000L).toInt())
+                s.write(done.array())
+
+                withTimeoutOrNull(3000L) { s.incoming.receive() }
+                val quit = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                quit.put("QUIT".toByteArray(Charsets.US_ASCII))
+                quit.putInt(0)
+                s.write(quit.array())
+            } finally {
+                s.close()
+            }
+        }
+
+        fun close() {
+            if (closed) return
+            closed = true
+            streams.values.forEach { it.incoming.close() }
+            streams.clear()
+            try { inp.close() } catch (_: Exception) {}
+            try { out.close() } catch (_: Exception) {}
+            try { sock.close() } catch (_: Exception) {}
+            scope.cancel()
+        }
     }
 }
