@@ -8,8 +8,8 @@
     <group
         android:pivotX="54"
         android:pivotY="54"
-        android:scaleX="0.62"
-        android:scaleY="0.62"
+        android:scaleX="0.60"
+        android:scaleY="0.60"
         android:translateX="-0.3">
         <path
             android:pathData="M31,32 C31,26.5 35.5,22 41,22 L57,22 C69.5,22 78,30.5 78,42.5 C78,51.2 72.5,58 63.8,60.6 L76.8,80.5 C78.4,83 76.6,86 73.6,86 L65.2,86 C63.2,86 61.4,84.9 60.5,83.1 L49.5,62.5 L45,62.5 L45,78 C45,82.4 41.4,86 37,86 C33.7,86 31,83.3 31,80 Z">
