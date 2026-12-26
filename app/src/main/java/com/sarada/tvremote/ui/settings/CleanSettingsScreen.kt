@@ -96,6 +96,7 @@ fun CleanSettingsScreen(
     onSaveWolMac: () -> Unit,
     onWakeTv: () -> Unit,
     onSaveTailscaleTvIp: (String) -> Unit,
+    onToggleTailscale: () -> Unit,
     onOpenTailscale: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onConnectTailscaleTv: (String) -> Unit,
@@ -261,19 +262,30 @@ fun CleanSettingsScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onToggleTailscale,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isTsOn) ExpressiveColors.Orange.copy(alpha = 0.22f) else ExpressiveColors.Teal,
+                        contentColor = if (isTsOn) ExpressiveColors.Text else ExpressiveColors.TealTextOn,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (isTsOn) "Turn OFF" else "Turn ON", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
                 FilledTonalButton(
                     onClick = onOpenTailscale,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(if (isTsOn) "Tailscale App" else "Open Tailscale", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Tailscale App", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
                 FilledTonalButton(
                     onClick = onOpenVpnSettings,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Always-On VPN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("VPN Settings", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 

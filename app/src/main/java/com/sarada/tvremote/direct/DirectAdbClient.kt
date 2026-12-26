@@ -256,11 +256,27 @@ class DirectAdbClient(context: Context) {
             }
             closeSocketQuiet()
             try {
-                val sock = Socket()
-                sock.connect(InetSocketAddress(cleanHost, port), 5000)
-                sock.soTimeout = 28000
-                val inp = sock.getInputStream()
-                val out = sock.getOutputStream()
+                val timeoutMs = if (TailscaleHelper.isTailscaleCgnatIp(cleanHost)) 9000 else 5000
+                var sock: Socket? = null
+                var lastErr: Exception? = null
+                for (attempt in 0..1) {
+                    val candidate = Socket()
+                    try {
+                        candidate.connect(InetSocketAddress(cleanHost, port), timeoutMs)
+                        sock = candidate
+                        break
+                    } catch (e: Exception) {
+                        try { candidate.close() } catch (_: Exception) {}
+                        lastErr = e
+                        if (attempt == 0 && TailscaleHelper.isTailscaleCgnatIp(cleanHost)) {
+                            kotlinx.coroutines.delay(400)
+                        }
+                    }
+                }
+                val connectedSock = sock ?: throw (lastErr ?: Exception("ADB TCP connect failed"))
+                connectedSock.soTimeout = 28000
+                val inp = connectedSock.getInputStream()
+                val out = connectedSock.getOutputStream()
 
                 val (priv, pub) = getOrCreateKeyPair()
                 writePacket(out, A_CNXN, ADB_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
@@ -270,8 +286,8 @@ class DirectAdbClient(context: Context) {
                     val pkt = readPacket(inp)
                     when (pkt.cmd) {
                         A_CNXN -> {
-                            sock.soTimeout = 10000
-                            socket = sock
+                            connectedSock.soTimeout = 10000
+                            socket = connectedSock
                             input = inp
                             output = out
                             val st = DirectAdbState(true, "$cleanHost:$port", null)
@@ -581,16 +597,32 @@ class DirectAdbClient(context: Context) {
         withContext(Dispatchers.IO) {
             val cleanHost = host.trim()
             if (cleanHost.isEmpty()) throw Exception("No TV IP provided")
-            val sock = Socket()
-            sock.tcpNoDelay = true
-            try {
-                sock.trafficClass = 0x10
-                sock.receiveBufferSize = 256 * 1024
-            } catch (_: Exception) {}
-            sock.connect(InetSocketAddress(cleanHost, port), 5000)
-            sock.soTimeout = 15000
-            val inp = sock.getInputStream()
-            val out = sock.getOutputStream()
+            val timeoutMs = if (TailscaleHelper.isTailscaleCgnatIp(cleanHost)) 9000 else 5000
+            var sock: Socket? = null
+            var lastConnErr: Exception? = null
+            for (attempt in 0..1) {
+                val candidate = Socket()
+                candidate.tcpNoDelay = true
+                try {
+                    candidate.trafficClass = 0x10
+                    candidate.receiveBufferSize = 256 * 1024
+                } catch (_: Exception) {}
+                try {
+                    candidate.connect(InetSocketAddress(cleanHost, port), timeoutMs)
+                    sock = candidate
+                    break
+                } catch (e: Exception) {
+                    try { candidate.close() } catch (_: Exception) {}
+                    lastConnErr = e
+                    if (attempt == 0 && TailscaleHelper.isTailscaleCgnatIp(cleanHost)) {
+                        kotlinx.coroutines.delay(400)
+                    }
+                }
+            }
+            val connectedSock = sock ?: throw (lastConnErr ?: Exception("ADB connect failed"))
+            connectedSock.soTimeout = 15000
+            val inp = connectedSock.getInputStream()
+            val out = connectedSock.getOutputStream()
             val (priv, pub) = getOrCreateKeyPair()
             writePacket(out, A_CNXN, ADB_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray(Charsets.UTF_8))
 
@@ -599,8 +631,8 @@ class DirectAdbClient(context: Context) {
                 val pkt = readPacket(inp)
                 when (pkt.cmd) {
                     A_CNXN -> {
-                        sock.soTimeout = 0 // Reader loop handles long-lived streams
-                        return@withContext AdbMultiplexSession(sock, inp, out)
+                        connectedSock.soTimeout = 0 // Reader loop handles long-lived streams
+                        return@withContext AdbMultiplexSession(connectedSock, inp, out)
                     }
                     A_AUTH -> {
                         if (pkt.arg0 == AUTH_TOKEN) {

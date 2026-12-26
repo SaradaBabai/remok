@@ -197,8 +197,8 @@ public class TvMediaAgent {
                     };
 
                     int[] typesToTry = Build.VERSION.SDK_INT >= 26
-                            ? new int[]{WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, 2015, 2006}
-                            : new int[]{2006, 2003};
+                            ? new int[]{WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, 2010, 2006, 2003}
+                            : new int[]{2010, 2006, 2003};
 
                     for (int wType : typesToTry) {
                         try {
@@ -274,13 +274,25 @@ public class TvMediaAgent {
                         curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
                         curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
                         updateCursorOverlay(mainHandler, wmHolder[0], cursorViewHolder[0], lpHolder[0], (int) curX, (int) curY);
-                        // Use SOURCE_TOUCHSCREEN for clicks so every TV app (YouTube, Netflix, Leanback) registers taps 100%
-                        injectMotion(inputMgr, injectMethod, 0, InputDevice.SOURCE_TOUCHSCREEN,
-                                now, now, MotionEvent.ACTION_DOWN, curX, curY, 0, 0f, touchProps, coords);
-                        Thread.sleep(28);
-                        long upTime = SystemClock.uptimeMillis();
-                        injectMotion(inputMgr, injectMethod, 0, InputDevice.SOURCE_TOUCHSCREEN,
-                                now, upTime, MotionEvent.ACTION_UP, curX, curY, 0, 0f, touchProps, coords);
+                        if (overlayReady[0]) {
+                            // Use SOURCE_TOUCHSCREEN for clicks when custom cursor overlay is drawn so TV apps register taps 100%
+                            injectMotion(inputMgr, injectMethod, 0, InputDevice.SOURCE_TOUCHSCREEN,
+                                    now, now, MotionEvent.ACTION_DOWN, curX, curY, 0, 0f, touchProps, coords);
+                            Thread.sleep(28);
+                            long upTime = SystemClock.uptimeMillis();
+                            injectMotion(inputMgr, injectMethod, 0, InputDevice.SOURCE_TOUCHSCREEN,
+                                    now, upTime, MotionEvent.ACTION_UP, curX, curY, 0, 0f, touchProps, coords);
+                        } else {
+                            // No overlay -> click via SOURCE_MOUSE so Android TV doesn't hide the native pointer
+                            injectMotion(inputMgr, injectMethod, mouseDevId, InputDevice.SOURCE_MOUSE,
+                                    now, now, MotionEvent.ACTION_DOWN, curX, curY, MotionEvent.BUTTON_PRIMARY, 0f, mouseProps, coords);
+                            Thread.sleep(28);
+                            long upTime = SystemClock.uptimeMillis();
+                            injectMotion(inputMgr, injectMethod, mouseDevId, InputDevice.SOURCE_MOUSE,
+                                    now, upTime, MotionEvent.ACTION_UP, curX, curY, 0, 0f, mouseProps, coords);
+                            injectMotion(inputMgr, injectMethod, mouseDevId, InputDevice.SOURCE_MOUSE,
+                                    upTime, upTime, MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, mouseProps, coords);
+                        }
                     } else if ("D".equals(cmd) && parts.length >= 3) {
                         curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
                         curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
@@ -400,6 +412,13 @@ public class TvMediaAgent {
             Class<?> at = Class.forName("android.app.ActivityThread");
             Object thread = at.getMethod("systemMain").invoke(null);
             Context sysCtx = (Context) at.getMethod("getSystemContext").invoke(thread);
+            try {
+                Context shellCtx = sysCtx.createPackageContext(
+                        "com.android.shell",
+                        Context.CONTEXT_IGNORE_SECURITY | Context.CONTEXT_INCLUDE_CODE
+                );
+                if (shellCtx != null) return shellCtx;
+            } catch (Throwable ignored) {}
             return new ContextWrapper(sysCtx) {
                 @Override public String getPackageName() { return "com.android.shell"; }
                 @Override public String getOpPackageName() { return "com.android.shell"; }

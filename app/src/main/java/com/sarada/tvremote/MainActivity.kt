@@ -325,6 +325,7 @@ private fun TvRemoteApp(
     var movieSceneTarget by remember { mutableStateOf(RemokPrefs.getMovieSceneTarget(context)) }
     var bedtimeMinutes by remember { mutableIntStateOf(RemokPrefs.getBedtimeSleepMinutes(context)) }
     var lastTsAutoConnectMs by remember { mutableLongStateOf(0L) }
+    var lastTailscaleToggleMs by remember { mutableLongStateOf(0L) }
 
     val privateAudioEngine = remember { TvMirrorEngine(context.applicationContext, directAdb) }
     val privateAudioStats by privateAudioEngine.stats.collectAsState()
@@ -688,11 +689,67 @@ private fun TvRemoteApp(
         val snap = TailscaleHelper.inspect(context)
         netSnap = snap
         if (!snap.tailscaleInstalled) {
-            errorBanner = "Install the official Tailscale app from Google Play Store for remote 5G TV access."
+            errorBanner = "Install the official Tailscale app from Google Play Store for remote TV access."
             return
         }
         if (!TailscaleHelper.openTailscaleApp(context)) {
             TailscaleHelper.openVpnSettings(context)
+        }
+    }
+
+    fun toggleTailscaleVpnSafe() {
+        performHaptic()
+        val snap = TailscaleHelper.inspect(context)
+        netSnap = snap
+        if (!snap.tailscaleInstalled) {
+            errorBanner = "Install the official Tailscale app from Google Play Store for remote TV access."
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastTailscaleToggleMs < 4_000L) {
+            return
+        }
+        lastTailscaleToggleMs = now
+
+        val wantConnect = snap.tailscaleIp.isNullOrBlank()
+        val sent = TailscaleHelper.sendVpnToggleBroadcast(context, connect = wantConnect)
+        if (!sent) {
+            openTailscalePanel()
+            return
+        }
+
+        infoBanner = if (wantConnect) "Turning ON Tailscale..." else "Turning OFF Tailscale..."
+        scope.launch {
+            if (wantConnect) {
+                repeat(7) {
+                    delay(400)
+                    val refreshed = TailscaleHelper.inspect(context)
+                    netSnap = refreshed
+                    if (!refreshed.tailscaleIp.isNullOrBlank()) {
+                        infoBanner = "Tailscale ON (${refreshed.tailscaleIp})"
+                        val tsHost = api.tailscaleTvIp
+                        if (!tsHost.isNullOrBlank() && refreshed.lanIp.isNullOrBlank()) {
+                            runCatching { directTv.connectOrPair(tsHost, "TV (Tailscale)") }
+                            runCatching { directAdb.connect(tsHost) }
+                        }
+                        return@launch
+                    }
+                }
+                infoBanner = "Tap Connect inside Tailscale (or enable Android Always-on VPN)."
+                TailscaleHelper.openTailscaleApp(context)
+            } else {
+                repeat(5) {
+                    delay(350)
+                    val refreshed = TailscaleHelper.inspect(context)
+                    netSnap = refreshed
+                    if (refreshed.tailscaleIp.isNullOrBlank()) {
+                        infoBanner = "Tailscale turned OFF."
+                        return@launch
+                    }
+                }
+                infoBanner = "Disconnect Tailscale in app (Android kept VPN active)."
+                TailscaleHelper.openTailscaleApp(context)
+            }
         }
     }
 
@@ -1104,7 +1161,7 @@ private fun TvRemoteApp(
                 demoMode = demoMode,
                 onDemoToggle = { demoMode = !demoMode },
                 onConnectClick = { showConnectDialog = true },
-                onTailscaleToggle = { openTailscalePanel() },
+                onTailscaleToggle = { toggleTailscaleVpnSafe() },
                 onSleepClick = { showSleepDialog = true },
                 onMirrorClick = { showMirrorDialog = true },
             )
@@ -1427,6 +1484,7 @@ private fun TvRemoteApp(
                         api.tailscaleTvIp = ip
                         infoBanner = if (ip.isBlank()) "Cleared Tailscale TV IP." else "Saved TV Tailscale IP: $ip"
                     },
+                    onToggleTailscale = { toggleTailscaleVpnSafe() },
                     onOpenTailscale = { openTailscalePanel() },
                     onOpenVpnSettings = {
                         performHaptic()
@@ -1645,9 +1703,10 @@ private fun TvRemoteApp(
     }
 
     if (showMagicDialog) {
+        val onRemoteTailscale = !netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()
         val targetMagicHost = directState.host
-            ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
-            ?: directTv.savedHost
+            ?: (if (onRemoteTailscale) api.tailscaleTvIp else null)
+            ?: (if (!onRemoteTailscale) directTv.savedHost else null)
             ?: effectiveHost
         MagicRemoteDialog(
             tvName = effectiveTvName,
@@ -3849,9 +3908,9 @@ private fun TailscaleCard(
                     Text("Tailscale Remote Access (Optional, No PC)", fontWeight = FontWeight.Bold)
                     Text(
                         when {
-                            isTsOn -> "Active on phone (${netSnap.tailscaleIp}) — Auto-switch ready on 5G!"
-                            netSnap.tailscaleInstalled -> "Installed on phone (currently OFF) — tap Open to toggle ON."
-                            else -> "Optional: install Tailscale on phone & TV to control your TV from 5G anywhere."
+                            isTsOn -> "Active on phone (${netSnap.tailscaleIp}) — Auto-switch ready via Tailscale!"
+                            netSnap.tailscaleInstalled -> "Installed on phone (currently OFF) — tap Turn ON or Open."
+                            else -> "Optional: install official Tailscale on phone & TV to control from anywhere."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (isTsOn) ExpressiveColors.Cyan else ExpressiveColors.Muted,
@@ -5027,7 +5086,7 @@ private fun MirrorVideoViewport(
                 Icon(Icons.Rounded.Tv, null, tint = ExpressiveColors.Teal, modifier = Modifier.size(36.dp))
                 Text("YouTube • Naatu Naatu (Demo)", fontWeight = FontWeight.Bold, color = ExpressiveColors.Text)
                 Text(
-                    "Live H.264 + Audio Mirror adapts quality to Wi-Fi / 5G Tailscale speed.",
+                    "Live H.264 + Audio Mirror adapts quality to Wi-Fi / Tailscale speed.",
                     fontSize = 11.sp,
                     color = ExpressiveColors.Muted,
                 )

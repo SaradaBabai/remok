@@ -1,8 +1,10 @@
 package com.sarada.tvremote.direct
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -14,11 +16,14 @@ data class NetworkSnapshot(
 )
 
 /**
- * Inspects local phone network interfaces to auto-detect Tailscale VPN (100.64.0.0/10)
- * and home Wi-Fi LAN IPv4 addresses, plus safe launchers for Tailscale & Android VPN Settings.
+ * Inspects local phone network interfaces to detect Tailscale VPN (100.64.0.0/10)
+ * and home Wi-Fi LAN IPv4 addresses, plus explicit user-triggered ON/OFF and app launchers.
  */
 object TailscaleHelper {
     private const val TAILSCALE_PKG = "com.tailscale.ipn"
+    private const val TAILSCALE_RECEIVER = "com.tailscale.ipn.IPNReceiver"
+    private const val ACTION_CONNECT_VPN = "com.tailscale.ipn.CONNECT_VPN"
+    private const val ACTION_DISCONNECT_VPN = "com.tailscale.ipn.DISCONNECT_VPN"
 
     fun isTailscaleCgnatIp(host: String?): Boolean {
         val parts = host?.trim()?.split('.') ?: return false
@@ -26,6 +31,22 @@ object TailscaleHelper {
         val a = parts[0].toIntOrNull() ?: return false
         val b = parts[1].toIntOrNull() ?: return false
         return a == 100 && b in 64..127
+    }
+
+    fun isTailscaleInstalled(context: Context): Boolean {
+        val pm = context.packageManager
+        val hasPkg = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageInfo(TAILSCALE_PKG, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(TAILSCALE_PKG, 0)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        return hasPkg || (pm.getLaunchIntentForPackage(TAILSCALE_PKG) != null)
     }
 
     fun inspect(context: Context): NetworkSnapshot {
@@ -54,20 +75,39 @@ object TailscaleHelper {
             }
         } catch (_: Exception) {}
 
-        val installed = try {
-            context.packageManager.getPackageInfo(TAILSCALE_PKG, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        } catch (_: Exception) {
-            false
-        }
-
         return NetworkSnapshot(
             tailscaleIp = tsIp,
             lanIp = lanIp,
-            tailscaleInstalled = installed,
+            tailscaleInstalled = (tsIp != null) || isTailscaleInstalled(context),
         )
+    }
+
+    /**
+     * Sends a single deliberate broadcast to Tailscale's IPNReceiver on explicit user tap.
+     * Never call from lifecycle callbacks (ON_RESUME/ON_STOP) to avoid IPNService state corruption.
+     */
+    fun sendVpnToggleBroadcast(context: Context, connect: Boolean): Boolean {
+        return try {
+            val action = if (connect) ACTION_CONNECT_VPN else ACTION_DISCONNECT_VPN
+            val intent = Intent(action).apply {
+                component = ComponentName(TAILSCALE_PKG, TAILSCALE_RECEIVER)
+                setPackage(TAILSCALE_PKG)
+            }
+            val receivers = if (Build.VERSION.SDK_INT >= 33) {
+                context.packageManager.queryBroadcastReceivers(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryBroadcastReceivers(intent, 0)
+            }
+            if (receivers.isEmpty()) return false
+            context.sendBroadcast(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun openTailscaleApp(context: Context): Boolean {

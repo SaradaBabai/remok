@@ -67,8 +67,9 @@ class MagicPointerEngine(
     private var session: DirectAdbClient.AdbMultiplexSession? = null
     private var mouseStream: DirectAdbClient.AdbStream? = null
     private var sendJob: Job? = null
+    private var watchJob: Job? = null
 
-    private val commandQueue = Channel<String>(capacity = Channel.CONFLATED)
+    private val commandQueue = Channel<String>(capacity = 64)
 
     // Gravity unit vector (defaults to phone held upright at ~45 deg)
     private var gx = 0f
@@ -120,26 +121,38 @@ class MagicPointerEngine(
                 val dexBytes = context.assets.open("remok-agent.dex").use { it.readBytes() }
                 mux.pushFileViaSync("/data/local/tmp/remok-agent.dex", dexBytes)
 
-                val stream = mux.openStream("exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent mouse")
+                val stream = try {
+                    mux.openStream("exec:CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent mouse")
+                } catch (_: Exception) {
+                    mux.openStream("shell:stty raw -echo 2>/dev/null; CLASSPATH=/data/local/tmp/remok-agent.dex app_process / TvMediaAgent mouse")
+                }
                 mouseStream = stream
 
-                // Wait for "OK:<w>:<h>\n" handshake from TvMediaAgent
+                // Wait for "OK:<w>:<h>:<overlay>\n" handshake from TvMediaAgent
                 val hdrBuf = ByteArrayOutputStream()
                 var readyLine: String? = null
-                val deadline = System.currentTimeMillis() + 5000L
+                var errorLine: String? = null
+                val deadline = System.currentTimeMillis() + 6000L
                 while (System.currentTimeMillis() < deadline && isActive) {
-                    val chunk = kotlinx.coroutines.withTimeoutOrNull(1200L) { stream.incoming.receiveCatching().getOrNull() }
+                    val chunk = kotlinx.coroutines.withTimeoutOrNull(1400L) { stream.incoming.receiveCatching().getOrNull() }
                         ?: break
                     hdrBuf.write(chunk)
                     val s = hdrBuf.toString("UTF-8")
-                    if ('\n' in s) {
-                        readyLine = s.substringBefore('\n').trim()
+                    val lines = s.lines()
+                    val okMatch = lines.firstOrNull { it.trim().startsWith("OK:") }
+                    if (okMatch != null) {
+                        readyLine = okMatch.trim()
+                        break
+                    }
+                    val errMatch = lines.firstOrNull { it.trim().startsWith("ERR:") }
+                    if (errMatch != null) {
+                        errorLine = errMatch.trim()
                         break
                     }
                 }
 
                 if (readyLine == null || !readyLine.startsWith("OK:")) {
-                    val msg = readyLine?.removePrefix("ERR:") ?: "TV pointer agent did not respond"
+                    val msg = errorLine?.removePrefix("ERR:") ?: "TV pointer agent did not respond"
                     throw IllegalStateException(msg)
                 }
 
@@ -165,11 +178,37 @@ class MagicPointerEngine(
                 // Center pointer immediately
                 sendLine("M 0.5000 0.5000")
 
+                // Watch ADB stream lifecycle so disconnects surface immediately instead of stalling silently
+                watchJob = launch {
+                    for (chunk in stream.incoming) {
+                        val txt = chunk.toString(Charsets.UTF_8).trim()
+                        if (txt.startsWith("ERR:")) {
+                            _state.value = _state.value.copy(
+                                connected = false,
+                                connecting = false,
+                                overlayActive = false,
+                                statusText = "Pointer disconnected",
+                                error = txt.removePrefix("ERR:"),
+                            )
+                            break
+                        }
+                    }
+                    if (_state.value.connected) {
+                        _state.value = _state.value.copy(
+                            connected = false,
+                            connecting = false,
+                            overlayActive = false,
+                            statusText = "Pointer disconnected",
+                            error = "TV pointer connection closed — tap Retry.",
+                        )
+                    }
+                }
+
                 // 60Hz rate-limited move sender + instant click/scroll channel
                 sendJob = launch {
                     while (isActive && !mux.closed) {
-                        val extra = commandQueue.tryReceive().getOrNull()
-                        if (extra != null) {
+                        while (true) {
+                            val extra = commandQueue.tryReceive().getOrNull() ?: break
                             sendLine(extra)
                         }
                         val cx = normX
@@ -204,6 +243,8 @@ class MagicPointerEngine(
 
     fun stop() {
         unregisterSensors()
+        try { watchJob?.cancel() } catch (_: Exception) {}
+        watchJob = null
         try { sendJob?.cancel() } catch (_: Exception) {}
         sendJob = null
         val s = mouseStream
