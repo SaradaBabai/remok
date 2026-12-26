@@ -1,15 +1,20 @@
 package com.sarada.tvremote
 
+import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
+import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.core.view.WindowCompat
@@ -106,9 +111,12 @@ import com.sarada.tvremote.direct.LocalChatEngine
 import com.sarada.tvremote.direct.LocalMediaCastServer
 import com.sarada.tvremote.direct.MirrorQuality
 import com.sarada.tvremote.direct.MirrorStreamStats
+import com.sarada.tvremote.direct.RemokPrefs
+import com.sarada.tvremote.direct.RemokRuntime
 import com.sarada.tvremote.direct.TailscaleHelper
 import com.sarada.tvremote.direct.TvMirrorEngine
 import com.sarada.tvremote.direct.WakeOnLan
+import com.sarada.tvremote.system.TvMediaNotifier
 import com.sarada.tvremote.ui.glass.AmbientBackdropGlow
 import com.sarada.tvremote.ui.glass.GlassFloatingNavBar
 import com.sarada.tvremote.ui.glass.GlassMediaStrip
@@ -117,6 +125,7 @@ import com.sarada.tvremote.ui.glass.GlassScope
 import com.sarada.tvremote.ui.glass.GlassSubModeSwitcher
 import com.sarada.tvremote.ui.glass.rememberReduceMotion
 import com.sarada.tvremote.ui.glass.springPress
+import com.sarada.tvremote.ui.settings.CleanSettingsScreen
 import com.sarada.tvremote.ui.theme.ExpressiveColors
 import com.sarada.tvremote.ui.theme.TVRemoteTheme
 import kotlinx.coroutines.Dispatchers
@@ -132,26 +141,50 @@ class MainActivity : ComponentActivity() {
     private lateinit var directTv: DirectTvClient
     private lateinit var directAdb: DirectAdbClient
     private lateinit var localCastServer: LocalMediaCastServer
+    private val inPipState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val api = RemoteApi(applicationContext)
-        directTv = DirectTvClient(applicationContext)
-        directAdb = DirectAdbClient(applicationContext)
-        localCastServer = LocalMediaCastServer(applicationContext)
+        directTv = RemokRuntime.directTv(applicationContext)
+        directAdb = RemokRuntime.directAdb(applicationContext)
+        localCastServer = RemokRuntime.castServer(applicationContext)
         setContent {
             TVRemoteTheme {
-                TvRemoteApp(api, directTv, directAdb, localCastServer)
+                val inPip by inPipState
+                TvRemoteApp(
+                    api = api,
+                    directTv = directTv,
+                    directAdb = directAdb,
+                    localCastServer = localCastServer,
+                    inPipMode = inPip,
+                    onEnterPip = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            runCatching {
+                                enterPictureInPictureMode(
+                                    PictureInPictureParams.Builder()
+                                        .setAspectRatio(Rational(16, 9))
+                                        .build()
+                                )
+                            }
+                        }
+                    },
+                )
             }
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipState.value = isInPictureInPictureMode
     }
 
     override fun onDestroy() {
         super.onDestroy()
         localCastServer.stop()
         directTv.stopDiscovery()
-        directTv.disconnect()
     }
 }
 
@@ -267,9 +300,12 @@ private fun TvRemoteApp(
     directTv: DirectTvClient,
     directAdb: DirectAdbClient,
     localCastServer: LocalMediaCastServer,
+    inPipMode: Boolean = false,
+    onEnterPip: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
-    val haptics = LocalHapticFeedback.current
+    val rawHaptics = LocalHapticFeedback.current
+    val haptics = rawHaptics
     val context = LocalContext.current
 
     var currentTab by remember { mutableStateOf(NavTab.Remote) }
@@ -278,11 +314,35 @@ private fun TvRemoteApp(
     var demoMode by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
     var netSnap by remember { mutableStateOf(TailscaleHelper.inspect(context)) }
-    var showPcSection by remember { mutableStateOf(api.serverUrl.isNotBlank()) }
     var pcStatus by remember { mutableStateOf<RemoteStatus?>(null) }
     var pcOnline by remember { mutableStateOf(false) }
     val directState by directTv.state.collectAsState()
     val directAdbState by directAdb.state.collectAsState()
+
+    var autoTailscaleConnect by remember { mutableStateOf(RemokPrefs.isAutoTailscaleEnabled(context)) }
+    var autoTailscaleDisconnect by remember { mutableStateOf(RemokPrefs.isAutoTailscaleDisconnectEnabled(context)) }
+    var lockScreenControls by remember { mutableStateOf(RemokPrefs.isLockScreenControlsEnabled(context)) }
+    var hapticsEnabled by remember { mutableStateOf(RemokPrefs.isHapticsEnabled(context)) }
+    var movieSceneTarget by remember { mutableStateOf(RemokPrefs.getMovieSceneTarget(context)) }
+    var bedtimeMinutes by remember { mutableIntStateOf(RemokPrefs.getBedtimeSleepMinutes(context)) }
+    var lastAutoTsMs by remember { mutableLongStateOf(0L) }
+
+    val privateAudioEngine = remember { TvMirrorEngine(context.applicationContext, directAdb) }
+    val privateAudioStats by privateAudioEngine.stats.collectAsState()
+    var privateListeningActive by remember { mutableStateOf(false) }
+    var pipActiveSession by remember { mutableStateOf(false) }
+    var wasInPip by remember { mutableStateOf(false) }
+
+    val performHaptic = {
+        if (hapticsEnabled) rawHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            lockScreenControls = false
+            RemokPrefs.setLockScreenControlsEnabled(context, false)
+        }
+    }
 
     var tvDetails by remember { mutableStateOf<TvDetails?>(null) }
     var installedApps by remember { mutableStateOf<List<InstalledTvApp>>(emptyList()) }
@@ -619,19 +679,88 @@ private fun TvRemoteApp(
         }
     }
 
+    fun triggerAutoTailscaleIfNeeded(manual: Boolean = false) {
+        val snap = TailscaleHelper.inspect(context)
+        netSnap = snap
+        val hasSavedTsIp = !api.tailscaleTvIp.isNullOrBlank()
+        val needsVpn = (snap.lanIp == null && snap.tailscaleIp == null && snap.tailscaleInstalled && (manual || (autoTailscaleConnect && hasSavedTsIp)))
+        if (!needsVpn) return
+        val now = System.currentTimeMillis()
+        if (!manual && now - lastAutoTsMs < 15_000L) return
+        lastAutoTsMs = now
+        val sent = TailscaleHelper.connectVpn(context)
+        if (sent) {
+            infoBanner = "Auto-enabling Tailscale VPN for 5G TV control..."
+            scope.launch {
+                repeat(8) {
+                    delay(800)
+                    val refreshed = TailscaleHelper.inspect(context)
+                    netSnap = refreshed
+                    if (!refreshed.tailscaleIp.isNullOrBlank()) {
+                        val tsHost = api.tailscaleTvIp
+                        if (!tsHost.isNullOrBlank()) {
+                            runCatching { directTv.connectOrPair(tsHost, "TV (Tailscale)") }
+                            runCatching { directAdb.connect(tsHost) }
+                        }
+                        infoBanner = "Tailscale VPN connected (${refreshed.tailscaleIp})!"
+                        return@launch
+                    }
+                }
+            }
+        } else if (manual) {
+            TailscaleHelper.openTailscaleApp(context)
+        }
+    }
+
+    fun toggleTailscaleVpn() {
+        performHaptic()
+        val snap = TailscaleHelper.inspect(context)
+        netSnap = snap
+        if (!snap.tailscaleInstalled) {
+            errorBanner = "Install Tailscale from Google Play Store for 5G remote control."
+            return
+        }
+        if (!snap.tailscaleIp.isNullOrBlank()) {
+            TailscaleHelper.disconnectVpn(context)
+            infoBanner = "Turning OFF Tailscale VPN..."
+            scope.launch {
+                delay(1200)
+                netSnap = TailscaleHelper.inspect(context)
+            }
+        } else {
+            triggerAutoTailscaleIfNeeded(manual = true)
+        }
+    }
+
     DisposableEffect(context) {
         val owner = context as? LifecycleOwner
         val obs = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                checkOtaSilently(force = true)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    checkOtaSilently(force = true)
+                    triggerAutoTailscaleIfNeeded(manual = false)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (autoTailscaleDisconnect && !inPipMode && !pipActiveSession) {
+                        val snap = TailscaleHelper.inspect(context)
+                        if (!snap.tailscaleIp.isNullOrBlank()) {
+                            TailscaleHelper.disconnectVpn(context)
+                        }
+                    }
+                }
+                else -> {}
             }
         }
         owner?.lifecycle?.addObserver(obs)
-        onDispose { owner?.lifecycle?.removeObserver(obs) }
+        onDispose {
+            owner?.lifecycle?.removeObserver(obs)
+            privateAudioEngine.stop()
+        }
     }
 
     LaunchedEffect(Unit) {
         directTv.startDiscovery()
+        triggerAutoTailscaleIfNeeded(manual = false)
         refreshStatus()
         if (pcOnline || !directTv.savedHost.isNullOrBlank()) {
             refreshInstalledApps()
@@ -728,7 +857,7 @@ private fun TvRemoteApp(
     }
 
     fun runTvAction(pcBlock: suspend () -> Unit, directBlock: suspend () -> Unit) {
-        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        performHaptic()
         if (demoMode && effectiveTvState != "connected") {
             errorBanner = null
             return
@@ -777,7 +906,7 @@ private fun TvRemoteApp(
     }
 
     fun boostTvRam() {
-        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        performHaptic()
         if (demoMode && effectiveTvState != "connected") {
             infoBanner = "Demo: Stopped 4 background apps & boosted TV RAM."
             return
@@ -811,6 +940,180 @@ private fun TvRemoteApp(
         }
     }
 
+    fun togglePrivateListening() {
+        performHaptic()
+        if (privateListeningActive) {
+            privateAudioEngine.stop()
+            privateListeningActive = false
+            if (!demoMode && effectiveMuted == true) {
+                runTvAction({ api.sendKey("KEYCODE_MUTE") }, { directTv.sendKey("KEYCODE_MUTE") })
+            }
+            infoBanner = "Private Listening stopped."
+            return
+        }
+        if (demoMode && effectiveTvState != "connected") {
+            privateListeningActive = true
+            infoBanner = "Demo: Private Listening active (TV muted, audio on phone)."
+            return
+        }
+        scope.launch {
+            try {
+                val h = directState.host
+                    ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+                    ?: directTv.savedHost
+                    ?: effectiveHost
+                if (h.isNullOrBlank()) {
+                    errorBanner = "Connect to your TV first."
+                    return@launch
+                }
+                if (!directAdb.state.value.connected) {
+                    val st = directAdb.connect(h)
+                    if (!st.connected) {
+                        errorBanner = st.error ?: "Connect TV ADB in Settings first for Private Listening."
+                        return@launch
+                    }
+                }
+                if (effectiveMuted != true) {
+                    runCatching { directTv.sendKey("KEYCODE_MUTE") }
+                }
+                privateAudioEngine.startAudioOnly(h, 5555)
+                privateListeningActive = true
+                infoBanner = "Private Listening ON — TV muted, streaming audio to your phone."
+            } catch (e: Exception) {
+                privateListeningActive = false
+                errorBanner = e.message
+            }
+        }
+    }
+
+    fun runScene(sceneId: String) {
+        performHaptic()
+        if (demoMode && effectiveTvState != "connected") {
+            infoBanner = "Demo: Activated ${sceneId.replaceFirstChar { it.uppercase() }} scene."
+            return
+        }
+        scope.launch {
+            try {
+                when (sceneId) {
+                    "movie" -> {
+                        if (directAdb.state.value.connected) {
+                            runCatching { directAdb.clearBackgroundApps(directState.currentApp) }
+                        }
+                        if (effectiveMuted == true) {
+                            runCatching { directTv.sendKey("KEYCODE_MUTE") }
+                        }
+                        val tgt = movieSceneTarget
+                        if ("://" !in tgt && directAdb.state.value.connected) {
+                            if (!directAdb.launchPackage(tgt)) directTv.launchApp(tgt)
+                        } else {
+                            directTv.launchApp(tgt)
+                        }
+                        infoBanner = "Movie Night activated!"
+                    }
+                    "bedtime" -> {
+                        repeat(4) {
+                            runCatching { directTv.sendKey("KEYCODE_VOLUME_DOWN") }
+                            delay(70)
+                        }
+                        applySleepTimerMinutes(bedtimeMinutes)
+                    }
+                    "clean" -> {
+                        val h = directState.host ?: directTv.savedHost ?: effectiveHost
+                        if (!directAdb.state.value.connected && !h.isNullOrBlank()) {
+                            runCatching { directAdb.connect(h) }
+                        }
+                        val count = if (directAdb.state.value.connected) {
+                            directAdb.clearBackgroundApps(directState.currentApp)
+                        } else 0
+                        val favTarget = pinnedApps.firstOrNull()?.target ?: movieSceneTarget
+                        if ("://" !in favTarget && directAdb.state.value.connected) {
+                            if (!directAdb.launchPackage(favTarget)) directTv.launchApp(favTarget)
+                        } else {
+                            directTv.launchApp(favTarget)
+                        }
+                        infoBanner = "Clean & Watch: freed $count background app(s) & launched app!"
+                    }
+                    "sports" -> {
+                        if (directAdb.state.value.connected) {
+                            runCatching { directAdb.clearBackgroundApps(directState.currentApp) }
+                        }
+                        runCatching { directTv.launchApp("https://www.hotstar.com") }
+                        infoBanner = "Sports Mode activated — JioHotstar launched!"
+                    }
+                }
+            } catch (e: Exception) {
+                errorBanner = e.message
+            }
+        }
+    }
+
+    LaunchedEffect(
+        lockScreenControls,
+        effectiveTvName,
+        effectiveTvState,
+        effectiveIsOn,
+        tvDetails?.nowPlayingTitle,
+        tvDetails?.nowPlayingState,
+        effectiveAppName,
+        demoMode,
+    ) {
+        val isPlaying = (tvDetails?.nowPlayingState?.equals("PLAYING", ignoreCase = true) == true) ||
+            (demoMode && effectiveTvState != "connected")
+        val connectedOrDemo = (effectiveTvState == "connected") || directAdbState.connected || demoMode
+        TvMediaNotifier.update(
+            context = context,
+            enabled = lockScreenControls,
+            tvName = if (demoMode && effectiveTvState != "connected") "Remok Demo TV" else effectiveTvName,
+            isConnectedOrDemo = connectedOrDemo,
+            isOn = if (demoMode && effectiveTvState != "connected") true else effectiveIsOn,
+            isPlaying = isPlaying,
+            mediaTitle = if (demoMode && effectiveTvState != "connected") "Demo Video" else tvDetails?.nowPlayingTitle,
+            appName = if (demoMode && effectiveTvState != "connected") "YouTube" else (tvDetails?.foregroundName ?: effectiveAppName),
+        )
+    }
+
+    LaunchedEffect(inPipMode) {
+        if (inPipMode) {
+            wasInPip = true
+        } else if (wasInPip) {
+            wasInPip = false
+            if (pipActiveSession) {
+                pipActiveSession = false
+                showMirrorDialog = true
+            }
+        }
+    }
+
+    if (inPipMode && pipActiveSession) {
+        val pipEngine = remember { TvMirrorEngine(context.applicationContext, directAdb) }
+        val pipStats by pipEngine.stats.collectAsState()
+        val pipBmp by pipEngine.fallbackBitmap.collectAsState()
+        val pipHost = directState.host
+            ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+            ?: directTv.savedHost
+            ?: effectiveHost
+        DisposableEffect(pipHost, demoMode) {
+            if (!demoMode && !pipHost.isNullOrBlank()) {
+                pipEngine.start(pipHost, 5555, MirrorQuality.SAFE)
+            }
+            onDispose { pipEngine.stop() }
+        }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            MirrorVideoViewport(
+                demoMode = demoMode,
+                stats = pipStats,
+                fallbackBmp = pipBmp,
+                engine = pipEngine,
+                touchControlEnabled = false,
+                onTouchTap = { _, _ -> },
+                onTouchSwipe = { _, _, _, _ -> },
+                onSingleTapWhenLocked = {},
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        return
+    }
+
     val reduceMotion = rememberReduceMotion()
     val navDestinations = remember {
         NavTab.entries.map { GlassNavDestination(id = it.name, label = it.label, icon = it.icon) }
@@ -841,20 +1144,14 @@ private fun TvRemoteApp(
                 muted = effectiveMuted,
                 adbConnected = directAdbState.connected || (tvDetails?.adbConnected == true),
                 sleepRemainingSec = sleepRemainingSec,
-                pcOnline = pcOnline,
-                useDirect = useDirect,
+                tailscaleInstalled = netSnap.tailscaleInstalled,
+                tailscaleActive = !netSnap.tailscaleIp.isNullOrBlank(),
                 demoMode = demoMode,
                 onDemoToggle = { demoMode = !demoMode },
                 onConnectClick = { showConnectDialog = true },
-                onModeToggle = {
-                    controlMode = if (controlMode == ControlMode.AUTO) ControlMode.DIRECT else ControlMode.AUTO
-                    if (controlMode == ControlMode.DIRECT) {
-                        scope.launch { directTv.connectIfSaved() }
-                    }
-                },
+                onTailscaleToggle = { toggleTailscaleVpn() },
                 onSleepClick = { showSleepDialog = true },
                 onMirrorClick = { showMirrorDialog = true },
-                onServerClick = { showServerDialog = true },
             )
 
             AnimatedVisibility(visible = errorBanner != null) {
@@ -976,7 +1273,7 @@ private fun TvRemoteApp(
                 NavTab.Remote -> RemoteScreen(
                     subTab = remoteSubTab,
                     onSubTabChange = { newSub ->
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performHaptic()
                         remoteSubTab = newSub
                     },
                     tvState = if (isSearching) "searching" else effectiveTvState,
@@ -985,13 +1282,15 @@ private fun TvRemoteApp(
                     muted = effectiveMuted,
                     adbConnected = directAdbState.connected || (tvDetails?.adbConnected == true),
                     sleepRemainingSec = sleepRemainingSec,
+                    privateListeningActive = privateListeningActive,
+                    privateAudioStatus = privateAudioStats.audioState,
                     demoMode = demoMode,
                     currentAppName = if (demoMode && effectiveTvState != "connected") "YouTube" else (tvDetails?.foregroundName ?: effectiveAppName),
                     nowPlayingTitle = if (demoMode && effectiveTvState != "connected") "Live Preview (Demo)" else tvDetails?.nowPlayingTitle,
                     nowPlayingState = if (demoMode && effectiveTvState != "connected") "PLAYING" else tvDetails?.nowPlayingState,
                     pinnedApps = pinnedApps,
                     onTogglePin = { name, target ->
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        performHaptic()
                         val exists = pinnedApps.any { it.target == target }
                         val updated = if (exists) {
                             pinnedApps.filterNot { it.target == target }
@@ -1005,8 +1304,10 @@ private fun TvRemoteApp(
                     onOpenChatTab = { currentTab = NavTab.Chat },
                     onOpenKeyboard = { showSmartKbdDialog = true },
                     onOpenMirror = { showMirrorDialog = true },
+                    onTogglePrivateListening = { togglePrivateListening() },
                     onBoostRam = { boostTvRam() },
                     onOpenSleepDialog = { showSleepDialog = true },
+                    onRunScene = { sceneId -> runScene(sceneId) },
                     onPickCastFile = { mediaPicker.launch("*/*") },
                     onKey = { code ->
                         if (code == "KEYCODE_POWER" && effectiveTvState != "connected" && !demoMode) {
@@ -1103,193 +1404,143 @@ private fun TvRemoteApp(
                     },
                 )
 
-                NavTab.Settings -> Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TvDetailsSection(
-                        pcOnline = pcOnline,
-                        useDirect = useDirect,
-                        directState = directState,
-                        directAdbConnected = directAdbState.connected,
-                        isTvOn = effectiveIsOn,
-                        details = tvDetails,
-                        geminiKey = geminiKeyState,
-                        onSaveGeminiKey = { key ->
-                            api.geminiApiKey = key
-                            geminiKeyState = api.geminiApiKey
-                            infoBanner = if (geminiKeyState.isBlank()) "Gemini key cleared — using offline Tenglish AI." else "Saved Gemini API key for Remok AI!"
-                        },
-                        onRefresh = { scope.launch { refreshDetails() } },
-                        onToggleAdb = {
-                            scope.launch {
-                                try {
-                                    if (!useDirect && pcOnline) {
-                                        if (tvDetails?.adbConnected == true) api.disconnectTvAdb() else api.connectTvAdb()
-                                    } else {
-                                        if (directAdb.state.value.connected) {
-                                            directAdb.disconnect()
-                                        } else {
-                                            val h = directState.host
-                                                ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
-                                                ?: directTv.savedHost
-                                                ?: effectiveHost
-                                            if (h.isNullOrBlank()) {
-                                                errorBanner = "Connect to your TV first (tap the TV bar at top)."
-                                            } else {
-                                                val st = directAdb.connect(h)
-                                                if (!st.connected && st.error != null) errorBanner = st.error
-                                                else infoBanner = "Direct ADB connected to $h:5555 (No PC needed!)"
-                                            }
-                                        }
-                                    }
-                                    refreshDetails()
-                                    if (pcOnline) refreshStatus()
-                                } catch (e: Exception) {
-                                    errorBanner = e.message
-                                }
-                            }
-                        },
-                        onStopApp = { pkg ->
-                            scope.launch {
-                                try {
-                                    if (!useDirect && pcOnline) api.stopBackgroundApp(pkg) else directAdb.forceStop(pkg)
-                                    refreshDetails()
-                                } catch (e: Exception) {
-                                    errorBanner = e.message
-                                }
-                            }
-                        },
-                        onClearRam = {
-                            scope.launch {
-                                try {
-                                    val count = if (!useDirect && pcOnline) {
-                                        api.clearBackgroundApps()
-                                    } else {
-                                        directAdb.clearBackgroundApps(directState.currentApp)
-                                    }
-                                    infoBanner = "Stopped $count background app(s) on your TV."
-                                    refreshDetails()
-                                } catch (e: Exception) {
-                                    errorBanner = e.message
-                                }
-                            }
-                        },
-                        onLaunch = { tgt -> runTvAction({ api.launchApp(tgt) }, { directTv.launchApp(tgt) }) },
-                    )
-                    TailscaleCard(
-                        netSnap = netSnap,
-                        savedTailscaleTvIp = api.tailscaleTvIp.orEmpty(),
-                        onSaveTailscaleTvIp = { ip ->
-                            api.tailscaleTvIp = ip
-                            infoBanner = if (ip.isBlank()) "Cleared Tailscale TV IP." else "Saved TV Tailscale IP: $ip"
-                        },
-                        onConnectTailscaleTv = { ip ->
-                            scope.launch {
-                                try {
-                                    api.tailscaleTvIp = ip
-                                    directTv.connectOrPair(ip, "TV (Tailscale)")
-                                    val st = directAdb.connect(ip)
-                                    if (st.connected) infoBanner = "Connected via Tailscale to $ip!"
-                                    refreshDetails()
-                                } catch (e: Exception) {
-                                    errorBanner = e.message
-                                }
-                            }
-                        },
-                        onOpenTailscale = {
-                            if (!TailscaleHelper.openTailscaleApp(context)) {
-                                errorBanner = "Install Tailscale from Google Play Store for remote access outside Wi-Fi."
-                            }
-                        },
-                    )
-                    WakeOnLanCard(
-                        macInput = wolMacInput,
-                        onMacChange = { wolMacInput = it },
-                        onSaveMac = {
-                            val saved = WakeOnLan.saveMac(context, wolMacInput)
-                            wolMacInput = saved
-                            infoBanner = if (saved.isBlank()) "Cleared TV MAC address." else "Saved TV MAC for Wake-on-LAN: $saved"
-                        },
-                        onWakeTv = {
-                            scope.launch {
-                                try {
-                                    val saved = WakeOnLan.saveMac(context, wolMacInput)
-                                    if (saved.isBlank()) {
-                                        errorBanner = "Enter TV MAC address (e.g. AA:BB:CC:DD:EE:FF) or connect TV ADB once to auto-detect."
-                                    } else {
-                                        WakeOnLan.sendMagicPacket(saved, directTv.savedHost ?: effectiveHost)
-                                        infoBanner = "Wake-on-LAN magic packet sent to $saved!"
-                                    }
-                                } catch (e: Exception) {
-                                    errorBanner = "Wake-on-LAN failed: ${e.message}"
-                                }
-                            }
-                        },
-                    )
-                    if (showPcSection || api.serverUrl.isNotBlank() || pcOnline) {
-                        PcAndLinkSection(
-                            pcOnline = pcOnline,
-                            status = pcStatus,
-                            serverUrl = api.serverUrl,
-                            onPcPower = { action, title ->
-                                if (action == "cancel") {
-                                    scope.launch {
-                                        try {
-                                            infoBanner = api.pcPower("cancel")
-                                            refreshStatus()
-                                        } catch (e: Exception) {
-                                            errorBanner = e.message
-                                        }
-                                    }
+                NavTab.Settings -> CleanSettingsScreen(
+                    appVersion = OtaUpdater.currentVersionName(context),
+                    directState = directState,
+                    directAdbConnected = directAdbState.connected,
+                    isTvOn = effectiveIsOn,
+                    details = tvDetails,
+                    netSnap = netSnap,
+                    savedTailscaleTvIp = api.tailscaleTvIp.orEmpty(),
+                    autoTailscaleConnect = autoTailscaleConnect,
+                    autoTailscaleDisconnect = autoTailscaleDisconnect,
+                    lockScreenControls = lockScreenControls,
+                    hapticsEnabled = hapticsEnabled,
+                    movieSceneTarget = movieSceneTarget,
+                    bedtimeMinutes = bedtimeMinutes,
+                    wolMacInput = wolMacInput,
+                    geminiKey = geminiKeyState,
+                    onRefreshTv = { scope.launch { refreshDetails() } },
+                    onToggleAdb = {
+                        scope.launch {
+                            try {
+                                if (directAdb.state.value.connected) {
+                                    directAdb.disconnect()
                                 } else {
-                                    pendingPcConfirm = action to title
-                                }
-                            },
-                            onSavePin = { pin, reqLan ->
-                                scope.launch {
-                                    try {
-                                        api.setPin(pin, reqLan)
-                                        infoBanner = "Access PIN saved!"
-                                        refreshStatus()
-                                    } catch (e: Exception) {
-                                        errorBanner = e.message
+                                    val h = directState.host
+                                        ?: (if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()) api.tailscaleTvIp else null)
+                                        ?: directTv.savedHost
+                                        ?: effectiveHost
+                                    if (h.isNullOrBlank()) {
+                                        errorBanner = "Connect to your TV first (tap the TV bar at top)."
+                                    } else {
+                                        val st = directAdb.connect(h)
+                                        if (!st.connected && st.error != null) errorBanner = st.error
+                                        else infoBanner = "Direct ADB connected to $h:5555!"
                                     }
                                 }
-                            },
-                            onToggleTunnel = {
-                                scope.launch {
-                                    try {
-                                        if (pcStatus?.tunnelStatus == "running") {
-                                            api.stopTunnel()
-                                            infoBanner = "Anywhere tunnel stopped."
-                                        } else {
-                                            val url = api.startTunnel()
-                                            if (!url.isNullOrBlank()) api.anywhereUrl = url
-                                            infoBanner = if (url != null) "Online URL ready for TV & RAM: $url" else "Tunnel started."
-                                        }
-                                        refreshStatus()
-                                    } catch (e: Exception) {
-                                        errorBanner = e.message
-                                    }
+                                refreshDetails()
+                            } catch (e: Exception) {
+                                errorBanner = e.message
+                            }
+                        }
+                    },
+                    onWolMacChange = { wolMacInput = it },
+                    onSaveWolMac = {
+                        val saved = WakeOnLan.saveMac(context, wolMacInput)
+                        wolMacInput = saved
+                        infoBanner = if (saved.isBlank()) "Cleared TV MAC address." else "Saved TV MAC for Wake-on-LAN: $saved"
+                    },
+                    onWakeTv = {
+                        scope.launch {
+                            try {
+                                val saved = WakeOnLan.saveMac(context, wolMacInput)
+                                if (saved.isBlank()) {
+                                    errorBanner = "Enter TV MAC address (AA:BB:CC:DD:EE:FF) or connect TV ADB once to auto-detect."
+                                } else {
+                                    WakeOnLan.sendMagicPacket(saved, directTv.savedHost ?: effectiveHost)
+                                    infoBanner = "Wake-on-LAN magic packet sent to $saved!"
                                 }
-                            },
-                            onUseAnywhereUrl = { url ->
-                                api.serverUrl = url
-                                infoBanner = "Using Anywhere Tunnel: $url"
-                                scope.launch { refreshStatus(); refreshDetails() }
-                            },
-                            onOpenServerSettings = { showServerDialog = true },
-                        )
-                    } else {
-                        FilledTonalButton(
-                            onClick = { showPcSection = true },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Advanced: Connect Optional PC Bridge Server") }
-                    }
-                    Spacer(Modifier.height(84.dp).navigationBarsPadding())
-                }
+                            } catch (e: Exception) {
+                                errorBanner = "Wake-on-LAN failed: ${e.message}"
+                            }
+                        }
+                    },
+                    onAutoTailscaleChange = { enabled ->
+                        autoTailscaleConnect = enabled
+                        RemokPrefs.setAutoTailscaleEnabled(context, enabled)
+                        if (enabled) triggerAutoTailscaleIfNeeded(manual = false)
+                    },
+                    onAutoTailscaleDisconnectChange = { enabled ->
+                        autoTailscaleDisconnect = enabled
+                        RemokPrefs.setAutoTailscaleDisconnectEnabled(context, enabled)
+                    },
+                    onSaveTailscaleTvIp = { ip ->
+                        api.tailscaleTvIp = ip
+                        infoBanner = if (ip.isBlank()) "Cleared Tailscale TV IP." else "Saved TV Tailscale IP: $ip"
+                    },
+                    onToggleTailscaleVpn = { toggleTailscaleVpn() },
+                    onConnectTailscaleTv = { ip ->
+                        scope.launch {
+                            try {
+                                api.tailscaleTvIp = ip
+                                directTv.connectOrPair(ip, "TV (Tailscale)")
+                                val st = directAdb.connect(ip)
+                                if (st.connected) infoBanner = "Connected via Tailscale to $ip!"
+                                refreshDetails()
+                            } catch (e: Exception) {
+                                errorBanner = e.message
+                            }
+                        }
+                    },
+                    onLockScreenControlsChange = { enabled ->
+                        lockScreenControls = enabled
+                        RemokPrefs.setLockScreenControlsEnabled(context, enabled)
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !TvMediaNotifier.canPost(context)
+                        ) {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else if (!enabled) {
+                            TvMediaNotifier.dismiss(context)
+                        }
+                    },
+                    onHapticsChange = { enabled ->
+                        hapticsEnabled = enabled
+                        RemokPrefs.setHapticsEnabled(context, enabled)
+                    },
+                    onMovieSceneTargetChange = { tgt ->
+                        movieSceneTarget = tgt
+                        RemokPrefs.setMovieSceneTarget(context, tgt)
+                    },
+                    onBedtimeMinutesChange = { mins ->
+                        bedtimeMinutes = mins
+                        RemokPrefs.setBedtimeSleepMinutes(context, mins)
+                    },
+                    onSaveGeminiKey = { key ->
+                        api.geminiApiKey = key
+                        geminiKeyState = api.geminiApiKey
+                        infoBanner = if (geminiKeyState.isBlank()) "Gemini key cleared — using offline Tenglish AI." else "Saved Gemini API key for Remok AI!"
+                    },
+                    onClearRam = { boostTvRam() },
+                    onStopApp = { pkg ->
+                        scope.launch {
+                            try {
+                                directAdb.forceStop(pkg)
+                                refreshDetails()
+                            } catch (e: Exception) {
+                                errorBanner = e.message
+                            }
+                        }
+                    },
+                    onLaunchApp = { tgt ->
+                        recordLocalHistory(context, tgt)
+                        runTvAction({ api.launchApp(tgt) }, { directTv.launchApp(tgt) })
+                    },
+                    onCheckUpdates = {
+                        infoBanner = "Checking GitHub for latest Remok release..."
+                        checkOtaSilently(force = true)
+                    },
+                )
             }
             }
         }
@@ -1431,6 +1682,11 @@ private fun TvRemoteApp(
                         }
                     },
                 )
+            },
+            onEnterPip = {
+                showMirrorDialog = false
+                pipActiveSession = true
+                onEnterPip()
             },
             onDismiss = { showMirrorDialog = false },
         )
@@ -1717,15 +1973,14 @@ private fun HeroStatusCard(
     muted: Boolean?,
     adbConnected: Boolean,
     sleepRemainingSec: Int,
-    pcOnline: Boolean,
-    useDirect: Boolean,
+    tailscaleInstalled: Boolean,
+    tailscaleActive: Boolean,
     demoMode: Boolean,
     onDemoToggle: () -> Unit,
     onConnectClick: () -> Unit,
-    onModeToggle: () -> Unit,
+    onTailscaleToggle: () -> Unit,
     onSleepClick: () -> Unit,
     onMirrorClick: () -> Unit,
-    onServerClick: () -> Unit,
 ) {
     val isConnected = tvState == "connected"
     val hr = remember { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
@@ -1792,26 +2047,30 @@ private fun HeroStatusCard(
                         .clickable { onDemoToggle() }
                         .padding(horizontal = 9.dp, vertical = 5.dp),
                 )
-                Text(
-                    text = if (useDirect) "Direct" else "PC+TV",
-                    color = ExpressiveColors.Teal,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color(0xFF35433D))
-                        .clickable { onModeToggle() }
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
-                )
-                IconButton(
-                    onClick = onServerClick,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x14FFFFFF))
-                        .border(1.dp, ExpressiveColors.Stroke, CircleShape),
-                ) {
-                    Icon(Icons.Rounded.Wifi, contentDescription = "Server URL", tint = ExpressiveColors.Text, modifier = Modifier.size(15.dp))
+                if (tailscaleInstalled || tailscaleActive) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (tailscaleActive) Color(0xFF1F382C) else Color(0x14FFFFFF))
+                            .border(1.dp, if (tailscaleActive) ExpressiveColors.Teal else ExpressiveColors.Stroke, CircleShape)
+                            .clickable { onTailscaleToggle() }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.VpnLock,
+                            contentDescription = "Toggle Tailscale",
+                            tint = if (tailscaleActive) ExpressiveColors.Teal else ExpressiveColors.Muted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (tailscaleActive) "VPN ON" else "VPN",
+                            color = if (tailscaleActive) ExpressiveColors.Teal else ExpressiveColors.Text,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }
@@ -2010,6 +2269,8 @@ private fun RemoteScreen(
     muted: Boolean?,
     adbConnected: Boolean,
     sleepRemainingSec: Int,
+    privateListeningActive: Boolean,
+    privateAudioStatus: String,
     demoMode: Boolean,
     currentAppName: String?,
     nowPlayingTitle: String?,
@@ -2020,8 +2281,10 @@ private fun RemoteScreen(
     onOpenChatTab: () -> Unit,
     onOpenKeyboard: () -> Unit,
     onOpenMirror: () -> Unit,
+    onTogglePrivateListening: () -> Unit,
     onBoostRam: () -> Unit,
     onOpenSleepDialog: () -> Unit,
+    onRunScene: (String) -> Unit,
     onPickCastFile: () -> Unit,
     onKey: (String) -> Unit,
     onLaunch: (String) -> Unit,
@@ -2035,30 +2298,60 @@ private fun RemoteScreen(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // SYMMETRICAL PRO QUICK DOCK: Live | Type | Boost | Sleep
+        // SYMMETRICAL PRO QUICK DOCK: Live TV | Listen (Private Audio) | Boost TV | Sleep
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             listOf(
-                Triple(Icons.Rounded.Visibility, "Live TV", onOpenMirror),
-                Triple(Icons.Rounded.Keyboard, "Keyboard", onOpenKeyboard),
-                Triple(Icons.Rounded.CleaningServices, "Boost TV", onBoostRam),
-                Triple(Icons.Rounded.Schedule, if (sleepRemainingSec > 0) "${sleepRemainingSec / 60}m" else "Sleep", onOpenSleepDialog),
-            ).forEach { (icon, lbl, act) ->
+                Triple(Icons.Rounded.Visibility, "Live TV", false to onOpenMirror),
+                Triple(
+                    Icons.Rounded.Headphones,
+                    if (privateListeningActive) "Listening" else "Listen",
+                    privateListeningActive to onTogglePrivateListening,
+                ),
+                Triple(Icons.Rounded.CleaningServices, "Boost TV", false to onBoostRam),
+                Triple(
+                    Icons.Rounded.Schedule,
+                    if (sleepRemainingSec > 0) "${sleepRemainingSec / 60}m" else "Sleep",
+                    (sleepRemainingSec > 0) to onOpenSleepDialog,
+                ),
+            ).forEach { (icon, lbl, stateAction) ->
+                val (active, act) = stateAction
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(ExpressiveColors.Panel2.copy(alpha = 0.88f))
-                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+                        .background(if (active) Color(0xFF1F382C) else ExpressiveColors.Panel2.copy(alpha = 0.88f))
+                        .border(1.dp, if (active) ExpressiveColors.Teal else Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
                         .springPress(pressedScale = 0.94f, onClick = act)
                         .padding(vertical = 8.dp, horizontal = 4.dp),
                 ) {
-                    Icon(icon, contentDescription = lbl, tint = ExpressiveColors.Teal, modifier = Modifier.size(17.dp))
+                    Icon(
+                        icon,
+                        contentDescription = lbl,
+                        tint = if (active) ExpressiveColors.TealLight else ExpressiveColors.Teal,
+                        modifier = Modifier.size(17.dp),
+                    )
                     Spacer(Modifier.height(2.dp))
-                    Text(lbl, color = ExpressiveColors.Text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(
+                        lbl,
+                        color = if (active) ExpressiveColors.Teal else ExpressiveColors.Text,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
                 }
             }
+        }
+
+        if (privateListeningActive) {
+            Text(
+                "Private Listening • $privateAudioStatus",
+                color = ExpressiveColors.Cyan,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
 
         // PANEL 1: REMOTE CONTROL CARD
@@ -2096,8 +2389,9 @@ private fun RemoteScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     NoxTopPill(Icons.Rounded.Tv, "Input") { onOpenHdmi() }
+                    NoxTopPill(Icons.Rounded.Keyboard, "Keys") { onOpenKeyboard() }
                     NoxTopPill(Icons.Rounded.Settings, "Setup") { onKey("KEYCODE_SETTINGS") }
                 }
                 val isStandby = (isTvOn == false) && (tvState == "connected" || adbConnected)
@@ -2397,6 +2691,35 @@ private fun RemoteScreen(
                 selectedIndex = subTab.ordinal,
                 onSelect = { onSubTabChange(RemoteSubTab.entries[it]) },
             )
+        }
+
+        // 1-TAP TV SCENES STRIP
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            items(
+                listOf(
+                    Triple("movie", "Movie Night", Icons.Rounded.Movie),
+                    Triple("bedtime", "Bedtime", Icons.Rounded.Bedtime),
+                    Triple("clean", "Clean & Watch", Icons.Rounded.CleaningServices),
+                    Triple("sports", "Sports Mode", Icons.Rounded.SportsCricket),
+                )
+            ) { (sceneId, label, icon) ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ExpressiveColors.Panel2.copy(alpha = 0.9f))
+                        .border(1.dp, ExpressiveColors.Stroke, CircleShape)
+                        .springPress(pressedScale = 0.94f) { onRunScene(sceneId) }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                ) {
+                    Icon(icon, contentDescription = null, tint = ExpressiveColors.Teal, modifier = Modifier.size(15.dp))
+                    Text(label, color = ExpressiveColors.Text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
 
         // PANEL 2: EXACT NOX "Pick up where you left off" CARD
@@ -3805,6 +4128,7 @@ private fun TvMirrorDialog(
     onKey: (String) -> Unit,
     onSendText: (String) -> Unit,
     onLaunchApp: (String) -> Unit,
+    onEnterPip: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -4207,6 +4531,14 @@ private fun TvMirrorDialog(
                         }
                         IconButton(onClick = { engine.forceResync() }) {
                             Icon(Icons.Rounded.Refresh, "Resync", tint = ExpressiveColors.Teal, modifier = Modifier.size(20.dp))
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            IconButton(onClick = {
+                                engine.stop()
+                                onEnterPip()
+                            }) {
+                                Icon(Icons.Rounded.PictureInPictureAlt, "Picture in Picture", tint = ExpressiveColors.Cyan)
+                            }
                         }
                         IconButton(onClick = { isFullscreen = true }) {
                             Icon(Icons.Rounded.Fullscreen, "Full Screen", tint = ExpressiveColors.Teal)

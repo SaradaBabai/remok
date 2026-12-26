@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingLeft="10dp"
+    android:paddingRight="10dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="8dp">
+
+    <ImageButton
+        android:id="@+id/widget_open_app"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:background="@drawable/widget_btn_bg"
+        android:contentDescription="Open Remok"
+        android:padding="7dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_brand_r" />
+
+    <TextView
+        android:id="@+id/widget_btn_power"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:gravity="center"
+        android:text="PWR"
+        android:textColor="#FFFF9B63"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/widget_btn_vol_down"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:gravity="center"
+        android:text="VOL-"
+        android:textColor="#FFF3F5EF"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/widget_btn_mute"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:gravity="center"
+        android:text="MUTE"
+        android:textColor="#FF69E5C2"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/widget_btn_vol_up"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:gravity="center"
+        android:text="VOL+"
+        android:textColor="#FFF3F5EF"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/widget_btn_play"
+        android:layout_width="0dp"
+        android:layout_height="40dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:gravity="center"
+        android:text="PLAY"
+        android:textColor="#FFA9F05D"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+</LinearLayout>

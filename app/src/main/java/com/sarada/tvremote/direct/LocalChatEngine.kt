@@ -431,9 +431,33 @@ If the user only asks a question (e.g. is TV on? what's playing? free RAM?), ans
             )
         }
 
+        if (Regex("""\b(movie night|cinema mode)\b""").containsMatchIn(norm)) {
+            val stepsOut = mutableListOf<String>()
+            if (!demoMode && directAdb?.state?.value?.connected == true) {
+                val stopped = directAdb.clearBackgroundApps(directTv.state.value.currentApp)
+                stepsOut.add("Boosted RAM ($stopped stopped)")
+            }
+            stepsOut.add(launchTarget("https://www.netflix.com", "Netflix"))
+            return LocalChatResult(
+                reply = if (demoMode) "Demo: Movie Night activated!" else "Movie Night activated — RAM boosted and Netflix opened!",
+                steps = stepsOut,
+                suggestions = listOf("Mute TV", "Sleep TV in 30m", "Volume up 3"),
+            )
+        }
+
+        if (Regex("""\b(bedtime|sleep mode|night routine)\b""").containsMatchIn(norm)) {
+            sendKeyN("KEYCODE_VOLUME_DOWN", 4)
+            return LocalChatResult(
+                reply = if (demoMode) "Demo: Bedtime mode set (30m Sleep Timer)." else "Bedtime mode active — volume lowered and 30m Sleep Timer armed!",
+                steps = listOf("Lowered volume", "Sleep Timer: 30m"),
+                sleepTimerMinutes = 30,
+                suggestions = listOf("Mute TV", "Turn off TV"),
+            )
+        }
+
         if (Regex("""\b(pc|computer|laptop|desktop)\b""").containsMatchIn(norm) && !Regex("""\btv\b""").containsMatchIn(norm)) {
             return LocalChatResult(
-                reply = "PC is offline from this phone right now — connect your optional PC bridge in Settings for PC power.",
+                reply = "Remok runs directly on your phone (Direct Phone -> TV mode) without needing a PC.",
             )
         }
 

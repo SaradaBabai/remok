@@ -1,5 +1,6 @@
 package com.sarada.tvremote.direct
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -74,5 +75,28 @@ object TailscaleHelper {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launch)
         return true
+    }
+
+    /**
+     * Triggers Tailscale VPN ON via its official broadcast receiver without leaving Remok.
+     */
+    fun connectVpn(context: Context): Boolean = sendTailscaleAction(context, "com.tailscale.ipn.CONNECT_VPN")
+
+    /**
+     * Triggers Tailscale VPN OFF via its official broadcast receiver.
+     */
+    fun disconnectVpn(context: Context): Boolean = sendTailscaleAction(context, "com.tailscale.ipn.DISCONNECT_VPN")
+
+    private fun sendTailscaleAction(context: Context, action: String): Boolean {
+        return try {
+            val intent = Intent(action).apply {
+                setPackage(TAILSCALE_PKG)
+                component = ComponentName(TAILSCALE_PKG, "com.tailscale.ipn.IPNReceiver")
+            }
+            context.sendBroadcast(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }

@@ -56,6 +56,7 @@ data class MirrorStreamStats(
     val modeLabel: String = "Connecting...",
     val audioState: String = "Starting audio...",
     val audioSupported: Boolean = true,
+    val audioOnly: Boolean = false,
     val buffering: Boolean = true,
     val error: String? = null,
 )
@@ -223,6 +224,41 @@ class TvMirrorEngine(
         _stats.value = _stats.value.copy(
             audioState = if (muted) "Muted" else if (_stats.value.audioSupported) "Live Audio" else _stats.value.audioState
         )
+    }
+
+    fun startAudioOnly(host: String, port: Int = 5555) {
+        stop()
+        currentHost = host.trim()
+        currentPort = port
+        isPaused = false
+        isAudioMuted = false
+        _fallbackBitmap.value = null
+        _stats.value = MirrorStreamStats(
+            modeLabel = "Private Listening",
+            audioState = "Connecting TV audio...",
+            audioOnly = true,
+            buffering = false,
+            error = null,
+        )
+
+        val engineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        scope = engineScope
+        engineScope.launch {
+            try {
+                val mux = directAdb.openDedicatedMultiplexSession(currentHost, currentPort)
+                session = mux
+                ensureAgentPushed(mux)
+                audioJob = engineScope.launch { runAudioLoop(mux) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _stats.value = _stats.value.copy(
+                    audioSupported = false,
+                    audioState = "Audio error: ${e.message}",
+                    error = e.message,
+                )
+            }
+        }
     }
 
     fun start(host: String, port: Int = 5555, quality: MirrorQuality = MirrorQuality.SAFE) {
