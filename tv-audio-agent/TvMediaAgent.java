@@ -3,6 +3,7 @@ import android.content.ContextWrapper;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.hardware.input.InputManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaCodec;
@@ -14,11 +15,19 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -46,7 +55,9 @@ public class TvMediaAgent {
         } catch (Throwable ignored) {}
 
         String mode = (args != null && args.length > 0) ? args[0] : "video";
-        if ("audio".equalsIgnoreCase(mode)) {
+        if ("mouse".equalsIgnoreCase(mode)) {
+            runMouseAgent();
+        } else if ("audio".equalsIgnoreCase(mode)) {
             boolean allowMicFallback = args.length > 1 && "1".equals(args[1]);
             runAudio(allowMicFallback);
         } else if ("lite".equalsIgnoreCase(mode)) {
@@ -67,6 +78,186 @@ public class TvMediaAgent {
 
     private static int parseInt(String s, int def) {
         try { return Integer.parseInt(s); } catch (Exception e) { return def; }
+    }
+
+    private static float parseFloat(String s, float def) {
+        try { return Float.parseFloat(s); } catch (Exception e) { return def; }
+    }
+
+    /**
+     * Real-time Magic Remote pointer injector (`mouse` mode):
+     * Reads normalized commands from stdin and injects native SOURCE_MOUSE events
+     * via InputManager/InputManagerGlobal at up to 60Hz with zero shell-spawn lag.
+     *
+     * Protocol:
+     *   M <nx> <ny>       -> hover move (shows native TV mouse arrow)
+     *   C <nx> <ny>       -> left click at cursor
+     *   D <nx> <ny>       -> drag down
+     *   G <nx> <ny>       -> drag move
+     *   U <nx> <ny>       -> drag up
+     *   S <nx> <ny> <dy>  -> vertical wheel scroll
+     *   K <keycode>       -> key press
+     */
+    private static void runMouseAgent() {
+        Context ctx = resolveShellContext();
+        int[] dispSize = detectDisplaySize(ctx);
+        int srcW = dispSize[0];
+        int srcH = dispSize[1];
+
+        Object inputMgr = null;
+        Method injectMethod = null;
+        try {
+            Class<?> imgCls = Class.forName("android.hardware.input.InputManagerGlobal");
+            inputMgr = imgCls.getMethod("getInstance").invoke(null);
+            injectMethod = imgCls.getMethod("injectInputEvent", InputEvent.class, int.class);
+        } catch (Throwable ignored) {}
+
+        if (inputMgr == null || injectMethod == null) {
+            try {
+                inputMgr = InputManager.class.getMethod("getInstance").invoke(null);
+                injectMethod = InputManager.class.getMethod("injectInputEvent", InputEvent.class, int.class);
+            } catch (Throwable ignored) {}
+        }
+
+        if (inputMgr == null || injectMethod == null) {
+            try {
+                System.out.write("ERR:InputManager unavailable\n".getBytes("UTF-8"));
+                System.out.flush();
+            } catch (Exception ignored) {}
+            return;
+        }
+
+        try {
+            System.out.write(("OK:" + srcW + ":" + srcH + "\n").getBytes("UTF-8"));
+            System.out.flush();
+        } catch (Exception e) {
+            return;
+        }
+
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[]{new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[]{new MotionEvent.PointerCoords()};
+
+        long dragDownTime = 0L;
+        float curX = srcW * 0.5f;
+        float curY = srcH * 0.5f;
+
+        // Show cursor at center immediately
+        injectMouseMotion(inputMgr, injectMethod, SystemClock.uptimeMillis(), MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, props, coords);
+
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(System.in, "UTF-8"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("\\s+");
+                String cmd = parts[0];
+                long now = SystemClock.uptimeMillis();
+                if ("M".equals(cmd) && parts.length >= 3) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    injectMouseMotion(inputMgr, injectMethod, now, MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, props, coords);
+                } else if ("C".equals(cmd) && parts.length >= 3) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    injectMouseMotion(inputMgr, injectMethod, now, MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, props, coords);
+                    injectMouseMotion(inputMgr, injectMethod, now, MotionEvent.ACTION_DOWN, curX, curY, MotionEvent.BUTTON_PRIMARY, 0f, props, coords);
+                    Thread.sleep(28);
+                    long upTime = SystemClock.uptimeMillis();
+                    injectMouseMotion(inputMgr, injectMethod, now, upTime, MotionEvent.ACTION_UP, curX, curY, 0, 0f, props, coords);
+                    injectMouseMotion(inputMgr, injectMethod, upTime, MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, props, coords);
+                } else if ("D".equals(cmd) && parts.length >= 3) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    dragDownTime = now;
+                    injectMouseMotion(inputMgr, injectMethod, dragDownTime, MotionEvent.ACTION_DOWN, curX, curY, MotionEvent.BUTTON_PRIMARY, 0f, props, coords);
+                } else if ("G".equals(cmd) && parts.length >= 3) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    injectMouseMotion(inputMgr, injectMethod, dragDownTime > 0 ? dragDownTime : now, now, MotionEvent.ACTION_MOVE, curX, curY, MotionEvent.BUTTON_PRIMARY, 0f, props, coords);
+                } else if ("U".equals(cmd) && parts.length >= 3) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    injectMouseMotion(inputMgr, injectMethod, dragDownTime > 0 ? dragDownTime : now, now, MotionEvent.ACTION_UP, curX, curY, 0, 0f, props, coords);
+                    dragDownTime = 0L;
+                    injectMouseMotion(inputMgr, injectMethod, now, MotionEvent.ACTION_HOVER_MOVE, curX, curY, 0, 0f, props, coords);
+                } else if ("S".equals(cmd) && parts.length >= 4) {
+                    curX = Math.max(0f, Math.min(srcW - 1f, parseFloat(parts[1], 0.5f) * srcW));
+                    curY = Math.max(0f, Math.min(srcH - 1f, parseFloat(parts[2], 0.5f) * srcH));
+                    float vScroll = parseFloat(parts[3], 0f);
+                    injectMouseMotion(inputMgr, injectMethod, now, now, MotionEvent.ACTION_SCROLL, curX, curY, 0, vScroll, props, coords);
+                } else if ("K".equals(cmd) && parts.length >= 2) {
+                    int code = parseInt(parts[1], -1);
+                    if (code > 0) {
+                        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_DPAD);
+                        KeyEvent up = new KeyEvent(now, now + 20, KeyEvent.ACTION_UP, code, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_DPAD);
+                        injectMethod.invoke(inputMgr, down, 0);
+                        injectMethod.invoke(inputMgr, up, 0);
+                    }
+                } else if ("Q".equals(cmd)) {
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void injectMouseMotion(
+            Object inputMgr,
+            Method injectMethod,
+            long eventTime,
+            int action,
+            float x,
+            float y,
+            int buttonState,
+            float vScroll,
+            MotionEvent.PointerProperties[] props,
+            MotionEvent.PointerCoords[] coords
+    ) {
+        injectMouseMotion(inputMgr, injectMethod, eventTime, eventTime, action, x, y, buttonState, vScroll, props, coords);
+    }
+
+    private static void injectMouseMotion(
+            Object inputMgr,
+            Method injectMethod,
+            long downTime,
+            long eventTime,
+            int action,
+            float x,
+            float y,
+            int buttonState,
+            float vScroll,
+            MotionEvent.PointerProperties[] props,
+            MotionEvent.PointerCoords[] coords
+    ) {
+        try {
+            coords[0].clear();
+            coords[0].x = x;
+            coords[0].y = y;
+            coords[0].pressure = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) ? 1.0f : 0.0f;
+            coords[0].size = 1.0f;
+            if (action == MotionEvent.ACTION_SCROLL) {
+                coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+            }
+            MotionEvent ev = MotionEvent.obtain(
+                    downTime,
+                    eventTime,
+                    action,
+                    1,
+                    props,
+                    coords,
+                    0,
+                    buttonState,
+                    1.0f,
+                    1.0f,
+                    0,
+                    0,
+                    InputDevice.SOURCE_MOUSE,
+                    0
+            );
+            injectMethod.invoke(inputMgr, ev, 0);
+            ev.recycle();
+        } catch (Throwable ignored) {}
     }
 
     private static Context resolveShellContext() {

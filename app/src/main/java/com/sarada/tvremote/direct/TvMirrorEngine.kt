@@ -312,7 +312,7 @@ class TvMirrorEngine(
     }
 
     private suspend fun ensureAgentPushed(mux: DirectAdbClient.AdbMultiplexSession) {
-        val targetKey = "$currentHost:$currentPort"
+        val targetKey = "$currentHost:$currentPort:v2.17-mouse"
         if (pushedAgentTarget == targetKey) return
         val dexBytes = context.assets.open("remok-agent.dex").use { it.readBytes() }
         mux.pushFileViaSync("/data/local/tmp/remok-agent.dex", dexBytes)
