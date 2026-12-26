@@ -70,6 +70,21 @@ object OtaUpdater {
     suspend fun checkLatestRelease(context: Context): OtaReleaseInfo =
         withContext(Dispatchers.IO) {
             val repo = DEFAULT_GITHUB_REPO
+            val localVer = currentVersionName(context)
+
+            // 1. Rate-limit-free primary check via github.com/releases/latest 302 Location header
+            val redirectTag = fetchLatestTagFromRedirect(repo)
+            if (!redirectTag.isNullOrBlank() && !isNewerVersion(redirectTag, localVer)) {
+                return@withContext OtaReleaseInfo(
+                    versionTag = redirectTag,
+                    changelog = "You are on the latest version.",
+                    apkDownloadUrl = "https://github.com/$repo/releases/download/$redirectTag/remok.apk",
+                    htmlUrl = "https://github.com/$repo/releases/tag/$redirectTag",
+                    updateAvailable = false,
+                )
+            }
+
+            // 2. Fetch release notes / exact asset URL from API (or fall back to redirectTag if 403 rate-limited)
             val url = URL("https://api.github.com/repos/$repo/releases/latest?t=${System.currentTimeMillis()}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -83,13 +98,22 @@ object OtaUpdater {
             }
             try {
                 val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-                val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
                 if (code !in 200..299) {
+                    if (!redirectTag.isNullOrBlank()) {
+                        return@withContext OtaReleaseInfo(
+                            versionTag = redirectTag,
+                            changelog = "New Remok $redirectTag release is ready to install.",
+                            apkDownloadUrl = "https://github.com/$repo/releases/download/$redirectTag/remok.apk",
+                            htmlUrl = "https://github.com/$repo/releases/tag/$redirectTag",
+                            updateAvailable = isNewerVersion(redirectTag, localVer),
+                        )
+                    }
                     throw IllegalStateException("GitHub check failed (HTTP $code)")
                 }
+                val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
                 val json = JSONObject(body)
                 val tag = json.optString("tag_name", "").ifBlank { json.optString("name", "") }
+                    .ifBlank { redirectTag.orEmpty() }
                 val notes = json.optString("body", "Bug fixes and improvements.").trim()
                 val htmlUrl = json.optString("html_url", "https://github.com/$repo/releases")
                 val assets = json.optJSONArray("assets")
@@ -109,18 +133,59 @@ object OtaUpdater {
                         }
                     }
                 }
-                val localVer = currentVersionName(context)
                 OtaReleaseInfo(
                     versionTag = tag.ifBlank { localVer },
                     changelog = notes.ifBlank { "New version available." },
-                    apkDownloadUrl = apkUrl ?: fallbackApkUrl,
+                    apkDownloadUrl = apkUrl ?: fallbackApkUrl
+                        ?: tag.takeIf { it.isNotBlank() }?.let { "https://github.com/$repo/releases/download/$it/remok.apk" },
                     htmlUrl = htmlUrl,
                     updateAvailable = tag.isNotBlank() && isNewerVersion(tag, localVer),
                 )
+            } catch (e: Exception) {
+                if (!redirectTag.isNullOrBlank()) {
+                    OtaReleaseInfo(
+                        versionTag = redirectTag,
+                        changelog = "New Remok $redirectTag release is ready to install.",
+                        apkDownloadUrl = "https://github.com/$repo/releases/download/$redirectTag/remok.apk",
+                        htmlUrl = "https://github.com/$repo/releases/tag/$redirectTag",
+                        updateAvailable = isNewerVersion(redirectTag, localVer),
+                    )
+                } else {
+                    throw e
+                }
             } finally {
                 conn.disconnect()
             }
         }
+
+    private fun fetchLatestTagFromRedirect(repo: String): String? {
+        val url = URL("https://github.com/$repo/releases/latest?t=${System.currentTimeMillis()}")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 5000
+            readTimeout = 6000
+            setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+            setRequestProperty("User-Agent", "Remok-Android")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location").orEmpty()
+                val marker = "/releases/tag/"
+                val idx = loc.indexOf(marker)
+                if (idx >= 0) loc.substring(idx + marker.length).substringBefore('?').substringBefore('#').trim()
+                else null
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     suspend fun downloadAndInstallApk(
         context: Context,
