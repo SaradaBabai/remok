@@ -4,36 +4,43 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- R2: Pure Minimal Green R-Remote -->
-    <path
-        android:pathData="M31,32 C31,26.5 35.5,22 41,22 L57,22 C69.5,22 78,30.5 78,42.5 C78,51.2 72.5,58 63.8,60.6 L76.8,80.5 C78.4,83 76.6,86 73.6,86 L65.2,86 C63.2,86 61.4,84.9 60.5,83.1 L49.5,62.5 L45,62.5 L45,78 C45,82.4 41.4,86 37,86 C33.7,86 31,83.3 31,80 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:startX="54"
-                android:startY="22"
-                android:endX="54"
-                android:endY="86"
-                android:type="linear">
-                <item android:offset="0" android:color="#FFC5FF79" />
-                <item android:offset="0.55" android:color="#FFA9F05D" />
-                <item android:offset="1" android:color="#FF8CE24A" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <!-- R2: Pure Minimal Green R-Remote centered inside 72dp adaptive safe zone -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.62"
+        android:scaleY="0.62"
+        android:translateX="-0.3">
+        <path
+            android:pathData="M31,32 C31,26.5 35.5,22 41,22 L57,22 C69.5,22 78,30.5 78,42.5 C78,51.2 72.5,58 63.8,60.6 L76.8,80.5 C78.4,83 76.6,86 73.6,86 L65.2,86 C63.2,86 61.4,84.9 60.5,83.1 L49.5,62.5 L45,62.5 L45,78 C45,82.4 41.4,86 37,86 C33.7,86 31,83.3 31,80 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="54"
+                    android:startY="22"
+                    android:endX="54"
+                    android:endY="86"
+                    android:type="linear">
+                    <item android:offset="0" android:color="#FFC5FF79" />
+                    <item android:offset="0.55" android:color="#FFA9F05D" />
+                    <item android:offset="1" android:color="#FF8CE24A" />
+                </gradient>
+            </aapt:attr>
+        </path>
 
-    <!-- D-Pad OK button cutout inside R bowl -->
-    <path
-        android:fillColor="#FF101313"
-        android:pathData="M55.5,32 A10.5,10.5 0 1,0 55.5,53 A10.5,10.5 0 1,0 55.5,32 Z" />
-    <path
-        android:fillColor="#FFA9F05D"
-        android:pathData="M55.5,37.5 A5,5 0 1,0 55.5,47.5 A5,5 0 1,0 55.5,37.5 Z" />
+        <!-- D-Pad OK button cutout inside R bowl -->
+        <path
+            android:fillColor="#FF101313"
+            android:pathData="M55.5,32 A10.5,10.5 0 1,0 55.5,53 A10.5,10.5 0 1,0 55.5,32 Z" />
+        <path
+            android:fillColor="#FFA9F05D"
+            android:pathData="M55.5,37.5 A5,5 0 1,0 55.5,47.5 A5,5 0 1,0 55.5,37.5 Z" />
 
-    <!-- Dual tactile button dots down the remote stem -->
-    <path
-        android:fillColor="#FF101313"
-        android:pathData="M38,65.7 A2.3,2.3 0 1,0 38,70.3 A2.3,2.3 0 1,0 38,65.7 Z" />
-    <path
-        android:fillColor="#FF101313"
-        android:pathData="M38,73.7 A2.3,2.3 0 1,0 38,78.3 A2.3,2.3 0 1,0 38,73.7 Z" />
+        <!-- Dual tactile button dots down the remote stem -->
+        <path
+            android:fillColor="#FF101313"
+            android:pathData="M38,65.7 A2.3,2.3 0 1,0 38,70.3 A2.3,2.3 0 1,0 38,65.7 Z" />
+        <path
+            android:fillColor="#FF101313"
+            android:pathData="M38,73.7 A2.3,2.3 0 1,0 38,78.3 A2.3,2.3 0 1,0 38,73.7 Z" />
+    </group>
 </vector>

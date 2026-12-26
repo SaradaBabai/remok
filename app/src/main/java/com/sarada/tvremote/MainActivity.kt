@@ -125,7 +125,6 @@ import com.sarada.tvremote.ui.glass.GlassScope
 import com.sarada.tvremote.ui.glass.GlassSubModeSwitcher
 import com.sarada.tvremote.ui.glass.rememberReduceMotion
 import com.sarada.tvremote.ui.glass.springPress
-import com.sarada.tvremote.ui.magic.MagicRemoteDialog
 import com.sarada.tvremote.ui.settings.CleanSettingsScreen
 import com.sarada.tvremote.ui.theme.ExpressiveColors
 import com.sarada.tvremote.ui.theme.TVRemoteTheme
@@ -360,7 +359,6 @@ private fun TvRemoteApp(
     var showSmartKbdDialog by remember { mutableStateOf(false) }
     var showPinLoginDialog by remember { mutableStateOf(false) }
     var showMirrorDialog by rememberSaveable { mutableStateOf(false) }
-    var showMagicDialog by rememberSaveable { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     var showServerDialog by remember { mutableStateOf(false) }
     var pendingPcConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -1316,10 +1314,6 @@ private fun TvRemoteApp(
                     onOpenChatTab = { currentTab = NavTab.Chat },
                     onOpenKeyboard = { showSmartKbdDialog = true },
                     onOpenMirror = { showMirrorDialog = true },
-                    onOpenMagic = {
-                        performHaptic()
-                        showMagicDialog = true
-                    },
                     onTogglePrivateListening = { togglePrivateListening() },
                     onBoostRam = { boostTvRam() },
                     onOpenSleepDialog = { showSleepDialog = true },
@@ -1699,22 +1693,6 @@ private fun TvRemoteApp(
                 onEnterPip()
             },
             onDismiss = { showMirrorDialog = false },
-        )
-    }
-
-    if (showMagicDialog) {
-        val onRemoteTailscale = !netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank()
-        val targetMagicHost = directState.host
-            ?: (if (onRemoteTailscale) api.tailscaleTvIp else null)
-            ?: (if (!onRemoteTailscale) directTv.savedHost else null)
-            ?: effectiveHost
-        MagicRemoteDialog(
-            tvName = effectiveTvName,
-            tvHost = targetMagicHost,
-            demoMode = demoMode,
-            directAdb = directAdb,
-            onKey = { code -> runTvAction({ api.sendKey(code) }, { directTv.sendKey(code) }) },
-            onDismiss = { showMagicDialog = false },
         )
     }
 
@@ -2307,7 +2285,6 @@ private fun RemoteScreen(
     onOpenChatTab: () -> Unit,
     onOpenKeyboard: () -> Unit,
     onOpenMirror: () -> Unit,
-    onOpenMagic: () -> Unit,
     onTogglePrivateListening: () -> Unit,
     onBoostRam: () -> Unit,
     onOpenSleepDialog: () -> Unit,
@@ -2418,7 +2395,6 @@ private fun RemoteScreen(
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     NoxTopPill(Icons.Rounded.Tv, "Input") { onOpenHdmi() }
-                    NoxTopPill(Icons.Rounded.Mouse, "Magic") { onOpenMagic() }
                     NoxTopPill(Icons.Rounded.Keyboard, "Keys") { onOpenKeyboard() }
                 }
                 val isStandby = (isTvOn == false) && (tvState == "connected" || adbConnected)
@@ -2604,20 +2580,8 @@ private fun RemoteScreen(
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Icon(Icons.Rounded.TouchApp, null, tint = ExpressiveColors.Cyan, modifier = Modifier.size(28.dp))
                                     Spacer(Modifier.height(4.dp))
-                                    Text("Magic Touchpad", color = ExpressiveColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("Touchpad", color = ExpressiveColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     Text("Glide • Tap OK • 2x Back", color = ExpressiveColors.Muted, fontSize = 9.sp)
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        "Air Mouse",
-                                        color = ExpressiveColors.TealTextOn,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(ExpressiveColors.Teal)
-                                            .clickable { onOpenMagic() }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
                                 }
                             }
                         }
