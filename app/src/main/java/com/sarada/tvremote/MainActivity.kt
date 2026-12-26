@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -22,8 +23,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -366,12 +370,6 @@ private fun TvRemoteApp(
             ChatBubble(
                 isUser = false,
                 text = "Hi! I'm Remok AI. Check TV ON/Standby status, boost RAM, set a Sleep Timer, or control & search apps in Tenglish or English.",
-                suggestions = listOf(
-                    "TV ON or Standby?",
-                    "What's playing?",
-                    "Boost TV RAM",
-                    "Sleep TV in 30m",
-                ),
             )
         )
     }
@@ -880,8 +878,8 @@ private fun TvRemoteApp(
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
-                            IconButton(onClick = { errorBanner = null }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                            IconButton(onClick = { errorBanner = null }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -905,8 +903,8 @@ private fun TvRemoteApp(
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
-                            IconButton(onClick = { infoBanner = null }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                            IconButton(onClick = { infoBanner = null }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -945,8 +943,8 @@ private fun TvRemoteApp(
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 ) { Text(if (otaDownloading) "${(otaProgress * 100).toInt()}%" else "Install", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                                 if (!otaDownloading) {
-                                    IconButton(onClick = { otaDismissed = true }, modifier = Modifier.size(26.dp)) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                                    IconButton(onClick = { otaDismissed = true }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -1076,7 +1074,6 @@ private fun TvRemoteApp(
                             ChatBubble(
                                 isUser = false,
                                 text = "Chat cleared. Ask Remok AI to check TV ON/Standby, boost RAM, set Sleep Timer, or launch apps.",
-                                suggestions = listOf("TV ON or Standby?", "What's playing?", "Boost TV RAM", "Sleep TV in 30m"),
                             )
                         )
                     },
@@ -1930,9 +1927,22 @@ private fun ExpressiveIconButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.92f else 1f, animationSpec = spring(), label = "btnScale")
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && !reduceMotion) 0.96f else 1f,
+        animationSpec = if (reduceMotion) snap() else spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "btnScale",
+    )
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1942,7 +1952,7 @@ private fun ExpressiveIconButton(
             .height(64.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(containerColor)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
             .padding(6.dp),
     ) {
         Icon(icon, contentDescription = label, tint = contentColor, modifier = Modifier.size(22.dp))
@@ -2318,22 +2328,30 @@ private fun RemoteScreen(
                 }
             }
 
-            // TV Color Dots Row
+            // TV Color Dots Row (visual 12.dp pill inside 48.dp touch target)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 listOf(
-                    Color(0xFFEF4444) to "KEYCODE_PROG_RED",
-                    Color(0xFF22C55E) to "KEYCODE_PROG_GREEN",
-                    Color(0xFFEAB308) to "KEYCODE_PROG_YELLOW",
-                    Color(0xFF3B82F6) to "KEYCODE_PROG_BLUE",
-                ).forEach { (bg, code) ->
+                    Triple(Color(0xFFEF4444), "KEYCODE_PROG_RED", "Red"),
+                    Triple(Color(0xFF22C55E), "KEYCODE_PROG_GREEN", "Green"),
+                    Triple(Color(0xFFEAB308), "KEYCODE_PROG_YELLOW", "Yellow"),
+                    Triple(Color(0xFF3B82F6), "KEYCODE_PROG_BLUE", "Blue"),
+                ).forEach { (bg, code, label) ->
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .weight(1f)
-                            .height(12.dp)
-                            .clip(CircleShape)
-                            .background(bg)
-                            .clickable { onKey(code) },
-                    )
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClickLabel = "$label button") { onKey(code) },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(12.dp)
+                                .clip(CircleShape)
+                                .background(bg),
+                        )
+                    }
                 }
             }
 
@@ -2731,8 +2749,8 @@ private fun AppsAndCastScreen(
                                             .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                                     ) {
                                         Text(fav.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                        IconButton(onClick = { onTogglePin(fav.name, fav.target) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Rounded.Close, contentDescription = "Unpin", modifier = Modifier.size(16.dp))
+                                        IconButton(onClick = { onTogglePin(fav.name, fav.target) }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Unpin ${fav.name}", modifier = Modifier.size(16.dp))
                                         }
                                     }
                                 }
@@ -3016,8 +3034,12 @@ private fun ChatScreen(
                                 ) { Text(msg.pendingPcLabel, fontWeight = FontWeight.Bold) }
                             }
                             if (msg.suggestions.isNotEmpty()) {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(msg.suggestions) { sug ->
+                                @OptIn(ExperimentalLayoutApi::class)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    msg.suggestions.forEach { sug ->
                                         Text(
                                             sug,
                                             color = ExpressiveColors.Orange,
@@ -3028,7 +3050,7 @@ private fun ChatScreen(
                                                 .background(ExpressiveColors.PowerBg)
                                                 .border(1.dp, ExpressiveColors.PowerStroke, CircleShape)
                                                 .clickable { onSend(sug) }
-                                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
                                         )
                                     }
                                 }
@@ -4155,13 +4177,13 @@ private fun TvMirrorDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        IconButton(onClick = { engine.forceResync() }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Refresh, "Resync", tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
+                        IconButton(onClick = { engine.forceResync() }) {
+                            Icon(Icons.Rounded.Refresh, "Resync", tint = ExpressiveColors.Teal, modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = { isFullscreen = true }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { isFullscreen = true }) {
                             Icon(Icons.Rounded.Fullscreen, "Full Screen", tint = ExpressiveColors.Teal)
                         }
-                        IconButton(onClick = closeSafely, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = closeSafely) {
                             Icon(Icons.Rounded.Close, "Close")
                         }
                     }
@@ -4210,7 +4232,11 @@ private fun TvMirrorDialog(
                                     onClick = { onKey("KEYCODE_POWER") },
                                     colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
                                     shape = RoundedCornerShape(12.dp),
-                                ) { Text("⏻ Turn ON TV", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                                ) {
+                                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Turn ON TV", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
                             }
                         }
                         // Quick Touch, Audio & Fullscreen corner pills
@@ -4225,12 +4251,23 @@ private fun TvMirrorDialog(
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.clickable { touchControlEnabled = !touchControlEnabled },
                             ) {
-                                Text(
-                                    if (touchControlEnabled) "🖱 Tap ON" else "🖱 Tap OFF",
-                                    fontSize = 10.sp,
-                                    color = if (touchControlEnabled) ExpressiveColors.Teal else ExpressiveColors.Muted,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.TouchApp,
+                                        contentDescription = null,
+                                        tint = if (touchControlEnabled) ExpressiveColors.Teal else ExpressiveColors.Muted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        if (touchControlEnabled) "Tap ON" else "Tap OFF",
+                                        fontSize = 10.sp,
+                                        color = if (touchControlEnabled) ExpressiveColors.Teal else ExpressiveColors.Muted,
+                                    )
+                                }
                             }
                             Surface(
                                 color = Color(0xBB0A0E0D),
@@ -4240,27 +4277,49 @@ private fun TvMirrorDialog(
                                     engine.setAudioMuted(isMuted)
                                 },
                             ) {
-                                Text(
-                                    if (!stats.audioSupported) "🔇 ${stats.audioState}"
-                                    else if (isMuted) "🔇 Muted"
-                                    else "🔊 ${stats.audioState}",
-                                    fontSize = 10.sp,
-                                    color = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                ) {
+                                    Icon(
+                                        if (isMuted || !stats.audioSupported) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                        contentDescription = null,
+                                        tint = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        if (!stats.audioSupported) stats.audioState
+                                        else if (isMuted) "Muted"
+                                        else stats.audioState,
+                                        fontSize = 10.sp,
+                                        color = if (isMuted || !stats.audioSupported) ExpressiveColors.Orange else ExpressiveColors.Teal,
+                                    )
+                                }
                             }
                             Surface(
                                 color = Color(0xBB0A0E0D),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.clickable { isFullscreen = true },
                             ) {
-                                Text(
-                                    "⛶ Full Screen",
-                                    fontSize = 10.sp,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Fullscreen,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        "Full Screen",
+                                        fontSize = 10.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                             }
                         }
                     }
@@ -4309,7 +4368,11 @@ private fun TvMirrorDialog(
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
-                        ) { Text("⌨️ Type", fontSize = 11.sp, maxLines = 1) }
+                        ) {
+                            Icon(Icons.Rounded.Keyboard, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Type", fontSize = 11.sp, maxLines = 1)
+                        }
 
                         FilledTonalButton(
                             onClick = {
@@ -4323,7 +4386,11 @@ private fun TvMirrorDialog(
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
-                        ) { Text("📱 Apps", fontSize = 11.sp, maxLines = 1) }
+                        ) {
+                            Icon(Icons.Rounded.Apps, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Apps", fontSize = 11.sp, maxLines = 1)
+                        }
 
                         Button(
                             onClick = {
@@ -4337,21 +4404,35 @@ private fun TvMirrorDialog(
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
-                        ) { Text(if (!isPaused) "⏸ Pause" else "▶ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+                        ) {
+                            Icon(
+                                if (!isPaused) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (!isPaused) "Pause" else "Play", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
 
                         FilledTonalButton(
                             onClick = { onKey("KEYCODE_VOLUME_MUTE") },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
-                        ) { Text("🔇 TV", fontSize = 11.sp, maxLines = 1) }
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("TV", fontSize = 11.sp, maxLines = 1)
+                        }
 
                         FilledTonalButton(
                             onClick = { onKey("KEYCODE_POWER") },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(0.75f),
-                        ) { Text("⏻", fontSize = 11.sp, maxLines = 1) }
+                        ) {
+                            Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "Power", modifier = Modifier.size(16.dp))
+                        }
                     }
 
                     if (showTypeBar) {
