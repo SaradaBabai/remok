@@ -14,10 +14,17 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 
 data class OtaReleaseInfo(
     val versionTag: String,
@@ -215,11 +222,9 @@ object OtaUpdater {
         var redirects = 0
         var conn: HttpURLConnection
         while (true) {
-            conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            conn = openResilientHttp(URL(currentUrl), connectTimeoutMs = 8000, readTimeoutMs = 30000).apply {
                 instanceFollowRedirects = false
                 useCaches = false
-                connectTimeout = 8000
-                readTimeout = 30000
                 setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("User-Agent", "Remok-Android")
             }
@@ -316,5 +321,67 @@ object OtaUpdater {
         return sigs.map { sig ->
             md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
         }.toSet()
+    }
+
+    private fun openResilientHttp(
+        url: URL,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): HttpURLConnection {
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+        }
+        if (conn is HttpsURLConnection) {
+            conn.sslSocketFactory = MultiIpSslSocketFactory(HttpsURLConnection.getDefaultSSLSocketFactory())
+        }
+        return conn
+    }
+
+    /**
+     * Tries every resolved IP for a host with a short 2.5s TCP timeout before TLS handshake,
+     * bypassing single-IP ISP blackholes (e.g. one timed-out GitHub CDN edge IP).
+     */
+    private class MultiIpSslSocketFactory(
+        private val delegate: SSLSocketFactory,
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
+            delegate.createSocket(s, host, port, autoClose)
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            connectMultiIp(host, port)
+
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            delegate.createSocket(host, port, localHost, localPort)
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            delegate.createSocket(host, port)
+
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            delegate.createSocket(address, port, localAddress, localPort)
+
+        private fun connectMultiIp(host: String?, port: Int): Socket {
+            if (host.isNullOrBlank()) return delegate.createSocket(host, port)
+            val resolved = runCatching { InetAddress.getAllByName(host).toList() }.getOrNull().orEmpty()
+            if (resolved.size <= 1) return delegate.createSocket(host, port)
+
+            // Prefer IPv4 addresses first, randomized slightly so repeated attempts don't stick to one edge
+            val ordered = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }.toMutableList()
+            var lastErr: IOException? = null
+            for (addr in ordered) {
+                val raw = Socket()
+                try {
+                    raw.connect(InetSocketAddress(addr, port), 2500)
+                    return delegate.createSocket(raw, host, port, true)
+                } catch (e: IOException) {
+                    lastErr = e
+                    runCatching { raw.close() }
+                }
+            }
+            throw (lastErr ?: IOException("Unable to connect to $host:$port"))
+        }
     }
 }

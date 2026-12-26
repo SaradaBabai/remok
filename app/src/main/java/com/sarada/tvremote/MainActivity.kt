@@ -83,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1745,11 +1746,17 @@ private fun HeroStatusCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(32.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(ExpressiveColors.Teal),
+                        .background(Color(0xFF141D1A))
+                        .border(1.dp, ExpressiveColors.Teal.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(4.dp),
                 ) {
-                    Text("◉", color = ExpressiveColors.TealTextOn, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                    Image(
+                        painter = painterResource(R.drawable.ic_brand_r),
+                        contentDescription = "Remok",
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
                 Column {
                     Text("Remok", color = ExpressiveColors.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp, letterSpacing = 1.sp)
