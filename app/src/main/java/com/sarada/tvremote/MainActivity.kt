@@ -22,11 +22,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -101,6 +108,14 @@ import com.sarada.tvremote.direct.MirrorStreamStats
 import com.sarada.tvremote.direct.TailscaleHelper
 import com.sarada.tvremote.direct.TvMirrorEngine
 import com.sarada.tvremote.direct.WakeOnLan
+import com.sarada.tvremote.ui.glass.AmbientBackdropGlow
+import com.sarada.tvremote.ui.glass.GlassFloatingNavBar
+import com.sarada.tvremote.ui.glass.GlassMediaStrip
+import com.sarada.tvremote.ui.glass.GlassNavDestination
+import com.sarada.tvremote.ui.glass.GlassScope
+import com.sarada.tvremote.ui.glass.GlassSubModeSwitcher
+import com.sarada.tvremote.ui.glass.rememberReduceMotion
+import com.sarada.tvremote.ui.glass.springPress
 import com.sarada.tvremote.ui.theme.ExpressiveColors
 import com.sarada.tvremote.ui.theme.TVRemoteTheme
 import kotlinx.coroutines.Dispatchers
@@ -795,44 +810,24 @@ private fun TvRemoteApp(
         }
     }
 
-    Scaffold(
-        containerColor = ExpressiveColors.Bg,
-        bottomBar = {
-            NavigationBar(
-                containerColor = ExpressiveColors.Panel,
-                tonalElevation = 0.dp,
-                modifier = Modifier.border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)),
-            ) {
-                NavTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            currentTab = tab
-                            if (tab == NavTab.Settings) scope.launch { refreshDetails() }
-                            if (tab == NavTab.Apps && installedApps.isEmpty() && pcOnline) {
-                                scope.launch { refreshInstalledApps() }
-                            }
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = ExpressiveColors.Teal,
-                            selectedTextColor = ExpressiveColors.Teal,
-                            indicatorColor = ExpressiveColors.Panel2,
-                            unselectedIconColor = ExpressiveColors.Muted,
-                            unselectedTextColor = ExpressiveColors.Muted,
-                        ),
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, maxLines = 1, fontSize = 11.sp) },
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
+    val reduceMotion = rememberReduceMotion()
+    val navDestinations = remember {
+        NavTab.entries.map { GlassNavDestination(id = it.name, label = it.label, icon = it.icon) }
+    }
+
+    GlassScope(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize()) {
+        AmbientBackdropGlow(
+            isOn = effectiveIsOn,
+            isConnected = (effectiveTvState == "connected") || directAdbState.connected,
+            demoMode = demoMode,
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 6.dp),
         ) {
             HeroStatusCard(
                 tvName = if (demoMode && effectiveTvState != "connected") "Remok Demo TV" else effectiveTvName,
@@ -959,9 +954,24 @@ private fun TvRemoteApp(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
-            when (currentTab) {
+            AnimatedContent(
+                targetState = currentTab,
+                transitionSpec = {
+                    if (reduceMotion) {
+                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                    } else {
+                        val forward = targetState.ordinal >= initialState.ordinal
+                        val slideDir = if (forward) 1 else -1
+                        (fadeIn(tween(220)) + slideInHorizontally(tween(240)) { slideDir * 44 })
+                            .togetherWith(fadeOut(tween(140)) + slideOutHorizontally(tween(180)) { -slideDir * 28 })
+                    }
+                },
+                label = "mainTabTransition",
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) { activeTab ->
+                when (activeTab) {
                 NavTab.Remote -> RemoteScreen(
                     subTab = remoteSubTab,
                     onSubTabChange = { newSub ->
@@ -1277,8 +1287,30 @@ private fun TvRemoteApp(
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text("Advanced: Connect Optional PC Bridge Server") }
                     }
+                    Spacer(Modifier.height(84.dp).navigationBarsPadding())
                 }
             }
+            }
+        }
+
+        // Floating Liquid Glass Navigation Pill + Live Mirror Glass FAB
+        GlassFloatingNavBar(
+            destinations = navDestinations,
+            selectedIndex = currentTab.ordinal,
+            onSelect = { idx ->
+                val tab = NavTab.entries[idx]
+                currentTab = tab
+                if (tab == NavTab.Settings) scope.launch { refreshDetails() }
+                if (tab == NavTab.Apps && installedApps.isEmpty() && pcOnline) {
+                    scope.launch { refreshInstalledApps() }
+                }
+            },
+            onMirrorClick = { showMirrorDialog = true },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 10.dp),
+        )
         }
     }
 
@@ -1702,7 +1734,7 @@ private fun HeroStatusCard(
         else -> "Good evening"
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
         // Compact Remok Header Row: [◉ Remok] ... [Demo] [Direct/PC] [Wifi]
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1779,14 +1811,14 @@ private fun HeroStatusCard(
 
         // Pro Device Connection & Live Power Telemetry Card
         Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0x14FFFFFF))
-                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
-                .clickable { onConnectClick() }
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .background(Color(0x16FFFFFF))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                .springPress(pressedScale = 0.985f, onClick = onConnectClick)
+                .padding(horizontal = 11.dp, vertical = 7.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1994,7 +2026,7 @@ private fun RemoteScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // SYMMETRICAL PRO QUICK DOCK: Live | Type | Boost | Sleep
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -2010,13 +2042,13 @@ private fun RemoteScreen(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(ExpressiveColors.Panel2)
-                        .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
-                        .clickable { act() }
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                        .background(ExpressiveColors.Panel2.copy(alpha = 0.88f))
+                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+                        .springPress(pressedScale = 0.94f, onClick = act)
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
                 ) {
-                    Icon(icon, contentDescription = lbl, tint = ExpressiveColors.Teal, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.height(3.dp))
+                    Icon(icon, contentDescription = lbl, tint = ExpressiveColors.Teal, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(lbl, color = ExpressiveColors.Text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
@@ -2027,10 +2059,10 @@ private fun RemoteScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(22.dp))
-                .background(Brush.linearGradient(listOf(Color(0xFF1B211F), ExpressiveColors.PanelDark)))
-                .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(22.dp))
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .background(Brush.linearGradient(listOf(Color(0xEE1B2220), Color(0xEC141A18))))
+                .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(22.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2122,42 +2154,51 @@ private fun RemoteScreen(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
-                        .widthIn(max = 246.dp)
+                        .widthIn(max = 212.dp)
                         .aspectRatio(1f)
                         .clip(CircleShape)
                         .background(Brush.radialGradient(listOf(ExpressiveColors.DialTop, ExpressiveColors.DialBottom)))
-                        .border(1.dp, ExpressiveColors.DialStroke, CircleShape),
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape),
                 ) {
-                    when (subTab) {
+                    AnimatedContent(
+                        targetState = subTab,
+                        transitionSpec = {
+                            fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                        },
+                        label = "remoteDialMode",
+                    ) { activeSubTab ->
+                    Box(modifier = Modifier.fillMaxSize()) {
+                    when (activeSubTab) {
                         RemoteSubTab.Dpad -> {
                             IconButton(
                                 onClick = { onKey("KEYCODE_DPAD_UP") },
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).size(60.dp),
-                            ) { Icon(Icons.Rounded.KeyboardArrowUp, "Up", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp).size(56.dp),
+                            ) { Icon(Icons.Rounded.KeyboardArrowUp, "Up", tint = Color(0xFFDBE4D9), modifier = Modifier.size(32.dp)) }
 
                             IconButton(
                                 onClick = { onKey("KEYCODE_DPAD_DOWN") },
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp).size(60.dp),
-                            ) { Icon(Icons.Rounded.KeyboardArrowDown, "Down", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp).size(56.dp),
+                            ) { Icon(Icons.Rounded.KeyboardArrowDown, "Down", tint = Color(0xFFDBE4D9), modifier = Modifier.size(32.dp)) }
 
                             IconButton(
                                 onClick = { onKey("KEYCODE_DPAD_LEFT") },
-                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp).size(60.dp),
-                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+                                modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(56.dp),
+                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Left", tint = Color(0xFFDBE4D9), modifier = Modifier.size(32.dp)) }
 
                             IconButton(
                                 onClick = { onKey("KEYCODE_DPAD_RIGHT") },
-                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).size(60.dp),
-                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right", tint = Color(0xFFDBE4D9), modifier = Modifier.size(34.dp)) }
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(56.dp),
+                            ) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Right", tint = Color(0xFFDBE4D9), modifier = Modifier.size(32.dp)) }
 
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .align(Alignment.Center)
-                                    .size(86.dp)
+                                    .size(78.dp)
                                     .clip(CircleShape)
                                     .background(Brush.linearGradient(listOf(ExpressiveColors.TealLight, ExpressiveColors.TealDeep)))
-                                    .clickable { onKey("KEYCODE_DPAD_CENTER") },
+                                    .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                    .springPress(pressedScale = 0.92f) { onKey("KEYCODE_DPAD_CENTER") },
                             ) {
                                 Text("OK", color = ExpressiveColors.TealTextOn, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
@@ -2271,6 +2312,8 @@ private fun RemoteScreen(
                             }
                         }
                     }
+                    }
+                    }
                 }
 
                 NoxAxisColumn(
@@ -2303,30 +2346,16 @@ private fun RemoteScreen(
                 ) { onKey("KEYCODE_MENU") }
             }
 
-            // BIGGER 5-Button Transport Row: [⏮] [▶ Highlighted] [⏹] [⏭] [🔇]
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                listOf(
-                    Icons.Rounded.SkipPrevious to "KEYCODE_MEDIA_PREVIOUS",
-                    Icons.Rounded.PlayArrow to "KEYCODE_MEDIA_PLAY_PAUSE",
-                    Icons.Rounded.Stop to "KEYCODE_MEDIA_STOP",
-                    Icons.Rounded.SkipNext to "KEYCODE_MEDIA_NEXT",
-                    Icons.AutoMirrored.Rounded.VolumeOff to "KEYCODE_MUTE",
-                ).forEachIndexed { idx, (icon, code) ->
-                    val isPlay = idx == 1
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isPlay) ExpressiveColors.PlayBg else Color(0xFF232A27))
-                            .border(1.dp, if (isPlay) ExpressiveColors.PlayStroke else ExpressiveColors.Stroke, RoundedCornerShape(14.dp))
-                            .clickable { onKey(code) },
-                    ) {
-                        Icon(icon, contentDescription = code, tint = if (isPlay) ExpressiveColors.Teal else Color(0xFFD4DDD5), modifier = Modifier.size(20.dp))
-                    }
-                }
-            }
+            // Morphing MaterialGlass Media Transport Strip
+            GlassMediaStrip(
+                isPlaying = nowPlayingState?.equals("PLAYING", ignoreCase = true) == true,
+                isMuted = muted == true,
+                onPrev = { onKey("KEYCODE_MEDIA_PREVIOUS") },
+                onPlayPause = { onKey("KEYCODE_MEDIA_PLAY_PAUSE") },
+                onStop = { onKey("KEYCODE_MEDIA_STOP") },
+                onNext = { onKey("KEYCODE_MEDIA_NEXT") },
+                onMute = { onKey("KEYCODE_MUTE") },
+            )
 
             // TV Color Dots Row (visual 12.dp pill inside 48.dp touch target)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -2342,7 +2371,7 @@ private fun RemoteScreen(
                             .weight(1f)
                             .height(48.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClickLabel = "$label button") { onKey(code) },
+                            .springPress(pressedScale = 0.94f) { onKey(code) },
                     ) {
                         Box(
                             modifier = Modifier
@@ -2355,29 +2384,12 @@ private fun RemoteScreen(
                 }
             }
 
-            // Remote Footer Mode Bar (#A9F05D Active Pill)
-            HorizontalDivider(color = Color(0xFF303934))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                RemoteSubTab.entries.forEach { tab ->
-                    val active = subTab == tab
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) ExpressiveColors.Teal else Color.Transparent)
-                            .clickable { onSubTabChange(tab) },
-                    ) {
-                        Text(
-                            tab.label,
-                            color = if (active) ExpressiveColors.TealTextOn else Color(0xFFA2AEA5),
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                            fontSize = 11.sp,
-                        )
-                    }
-                }
-            }
+            // Stretchy Spring-Animated Mode Switcher
+            GlassSubModeSwitcher(
+                labels = RemoteSubTab.entries.map { it.label },
+                selectedIndex = subTab.ordinal,
+                onSelect = { onSubTabChange(RemoteSubTab.entries[it]) },
+            )
         }
 
         // PANEL 2: EXACT NOX "Pick up where you left off" CARD
@@ -2443,14 +2455,19 @@ private fun RemoteScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
                             .clip(RoundedCornerShape(9.dp))
                             .background(ExpressiveColors.Teal)
-                            .clickable { if (tvStandby) onKey("KEYCODE_POWER") else onOpenMirror() }
+                            .springPress(pressedScale = 0.94f) { if (tvStandby) onKey("KEYCODE_POWER") else onOpenMirror() }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        Text(if (tvStandby) "⏻ WAKE TV" else "WATCH LIVE", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        if (tvStandby) {
+                            Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, tint = ExpressiveColors.TealTextOn, modifier = Modifier.size(13.dp))
+                        }
+                        Text(if (tvStandby) "WAKE TV" else "WATCH LIVE", color = ExpressiveColors.TealTextOn, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                     Box(
                         modifier = Modifier
@@ -2568,7 +2585,7 @@ private fun RemoteScreen(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(84.dp).navigationBarsPadding())
     }
 }
 
@@ -2578,11 +2595,11 @@ private fun NoxTopPill(icon: ImageVector, label: String, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
-            .height(42.dp)
+            .height(40.dp)
             .clip(RoundedCornerShape(13.dp))
             .background(Color(0xFF232A27))
             .border(1.dp, ExpressiveColors.Stroke, RoundedCornerShape(13.dp))
-            .clickable { onClick() }
+            .springPress(pressedScale = 0.94f, onClick = onClick)
             .padding(horizontal = 12.dp),
     ) {
         Icon(icon, contentDescription = label, tint = Color(0xFFD6DDD5), modifier = Modifier.size(16.dp))
@@ -2602,11 +2619,11 @@ private fun NoxThumbNavBtn(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(52.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .height(48.dp)
+            .clip(RoundedCornerShape(15.dp))
             .background(if (highlighted) Color(0xFF25332E) else Color(0xFF232A27))
-            .border(1.dp, if (highlighted) Color(0xFF3A5247) else ExpressiveColors.Stroke, RoundedCornerShape(16.dp))
-            .clickable { onClick() },
+            .border(1.dp, if (highlighted) Color(0xFF3A5247) else ExpressiveColors.Stroke, RoundedCornerShape(15.dp))
+            .springPress(pressedScale = 0.94f, onClick = onClick),
     ) {
         Icon(
             icon,
@@ -2633,29 +2650,29 @@ private fun NoxAxisColumn(
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.width(56.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.width(54.dp),
     ) {
         Text(label, fontSize = 9.sp, letterSpacing = 1.sp, color = Color(0xFF89978E), fontWeight = FontWeight.Bold)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(54.dp, 56.dp)
-                .clip(RoundedCornerShape(17.dp))
+                .size(52.dp, 52.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(Brush.linearGradient(listOf(Color(0xFF28302C), ExpressiveColors.DialBottom)))
-                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(17.dp))
-                .clickable { onUp() },
+                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(16.dp))
+                .springPress(pressedScale = 0.92f, onClick = onUp),
         ) {
             Text("＋", color = accent, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(54.dp, 56.dp)
-                .clip(RoundedCornerShape(17.dp))
+                .size(52.dp, 52.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(Brush.linearGradient(listOf(Color(0xFF28302C), ExpressiveColors.DialBottom)))
-                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(17.dp))
-                .clickable { onDown() },
+                .border(1.dp, Color(0xFF3A4640), RoundedCornerShape(16.dp))
+                .springPress(pressedScale = 0.92f, onClick = onDown),
         ) {
             Text("−", color = accent, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         }
@@ -2848,7 +2865,7 @@ private fun AppsAndCastScreen(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(84.dp).navigationBarsPadding())
     }
 
     if (showAddPinDialog) {
@@ -3064,7 +3081,11 @@ private fun ChatScreen(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(bottom = 82.dp),
         ) {
             OutlinedTextField(
                 value = input,
