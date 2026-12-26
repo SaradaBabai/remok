@@ -84,8 +84,6 @@ fun CleanSettingsScreen(
     details: TvDetails?,
     netSnap: NetworkSnapshot,
     savedTailscaleTvIp: String,
-    autoTailscaleConnect: Boolean,
-    autoTailscaleDisconnect: Boolean,
     lockScreenControls: Boolean,
     hapticsEnabled: Boolean,
     movieSceneTarget: String,
@@ -97,10 +95,9 @@ fun CleanSettingsScreen(
     onWolMacChange: (String) -> Unit,
     onSaveWolMac: () -> Unit,
     onWakeTv: () -> Unit,
-    onAutoTailscaleChange: (Boolean) -> Unit,
-    onAutoTailscaleDisconnectChange: (Boolean) -> Unit,
     onSaveTailscaleTvIp: (String) -> Unit,
-    onToggleTailscaleVpn: () -> Unit,
+    onOpenTailscale: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
     onConnectTailscaleTv: (String) -> Unit,
     onLockScreenControlsChange: (Boolean) -> Unit,
     onHapticsChange: (Boolean) -> Unit,
@@ -232,33 +229,20 @@ fun CleanSettingsScreen(
             }
         }
 
-        // 2. AUTO-TAILSCALE VPN (ZERO APP SWITCHING)
+        // 2. TAILSCALE REMOTE ACCESS (USES YOUR EXISTING TAILSCALE APP)
         SettingsSectionCard(
             icon = Icons.Rounded.VpnLock,
             iconTint = if (isTsOn) ExpressiveColors.Teal else ExpressiveColors.Cyan,
-            title = "Tailscale 5G Auto-VPN",
+            title = "Tailscale Remote Access",
         ) {
             Text(
                 when {
-                    isTsOn -> "VPN Active (${netSnap.tailscaleIp}) — 5G TV control ready."
-                    netSnap.tailscaleInstalled -> "Installed (OFF) — Remok can auto-enable Tailscale when on 5G."
-                    else -> "Install Tailscale on phone & TV for remote control away from Wi-Fi."
+                    isTsOn -> "Tailscale Active (${netSnap.tailscaleIp}) — TV remote works outside Wi-Fi."
+                    netSnap.tailscaleInstalled -> "Tailscale is installed on this phone. Tip: enable Android 'Always-on VPN' for Tailscale once so you never have to switch apps."
+                    else -> "Optional: install the official Tailscale app on phone & TV to control from anywhere."
                 },
                 fontSize = 12.sp,
                 color = if (isTsOn) ExpressiveColors.Cyan else ExpressiveColors.Muted,
-            )
-
-            SettingsSwitchRow(
-                title = "Auto-Connect Tailscale on 5G",
-                subtitle = "Automatically turns ON VPN inside Remok when away from home Wi-Fi",
-                checked = autoTailscaleConnect,
-                onCheckedChange = onAutoTailscaleChange,
-            )
-            SettingsSwitchRow(
-                title = "Auto-Disconnect on App Exit",
-                subtitle = "Turns OFF Tailscale VPN when you close Remok",
-                checked = autoTailscaleDisconnect,
-                onCheckedChange = onAutoTailscaleDisconnectChange,
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -278,20 +262,28 @@ fun CleanSettingsScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 FilledTonalButton(
-                    onClick = onToggleTailscaleVpn,
+                    onClick = onOpenTailscale,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(if (isTsOn) "Turn OFF VPN" else "Turn ON VPN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (isTsOn) "Tailscale App" else "Open Tailscale", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
-                if (tsIpDraft.isNotBlank()) {
-                    Button(
-                        onClick = { onConnectTailscaleTv(tsIpDraft.trim()) },
-                        colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Connect TV", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                FilledTonalButton(
+                    onClick = onOpenVpnSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Always-On VPN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+
+            if (tsIpDraft.isNotBlank()) {
+                Button(
+                    onClick = { onConnectTailscaleTv(tsIpDraft.trim()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = ExpressiveColors.Teal, contentColor = ExpressiveColors.TealTextOn),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Connect TV via Tailscale", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
             }
         }
 

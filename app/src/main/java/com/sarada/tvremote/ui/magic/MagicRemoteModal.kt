@@ -123,10 +123,13 @@ fun MagicRemoteDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Magic Remote", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ExpressiveColors.Text)
                         Text(
-                            if (demoMode) "Demo Mode • Aim phone or glide pad"
-                            else "$tvName • ${state.statusText}",
+                            when {
+                                demoMode -> "Demo Mode • Aim phone or glide pad"
+                                tvHost.isNullOrBlank() -> "No TV connected yet"
+                                else -> "$tvName • ${state.statusText}"
+                            },
                             fontSize = 11.sp,
-                            color = if (state.error != null) ExpressiveColors.Orange else ExpressiveColors.Cyan,
+                            color = if (state.error != null || (!demoMode && tvHost.isNullOrBlank())) ExpressiveColors.Orange else ExpressiveColors.Cyan,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -141,6 +144,42 @@ fun MagicRemoteDialog(
                         onDismiss()
                     }) {
                         Icon(Icons.Rounded.Close, "Close", tint = ExpressiveColors.Text)
+                    }
+                }
+
+                val bannerError = when {
+                    demoMode -> null
+                    tvHost.isNullOrBlank() -> "Connect to your TV first, then open Magic Remote for a live TV cursor."
+                    state.error != null -> state.error
+                    else -> null
+                }
+                if (bannerError != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(ExpressiveColors.Orange.copy(alpha = 0.14f))
+                            .border(1.dp, ExpressiveColors.Orange.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            bannerError,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = ExpressiveColors.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!tvHost.isNullOrBlank()) {
+                            FilledTonalButton(
+                                onClick = { engine.start(tvHost, 5555) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(if (state.connecting) "..." else "Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
 

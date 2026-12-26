@@ -47,12 +47,6 @@ class TvRemoteActionReceiver : BroadcastReceiver() {
             try {
                 val tv = RemokRuntime.directTv(appCtx)
                 if (tv.state.value.state != "connected") {
-                    val snap = TailscaleHelper.inspect(appCtx)
-                    if (snap.lanIp == null && snap.tailscaleIp == null && snap.tailscaleInstalled &&
-                        RemokPrefs.isAutoTailscaleEnabled(appCtx)
-                    ) {
-                        TailscaleHelper.connectVpn(appCtx)
-                    }
                     if (keycode == "KEYCODE_POWER") {
                         val mac = WakeOnLan.savedMac(appCtx)
                         if (mac.isNotBlank()) {

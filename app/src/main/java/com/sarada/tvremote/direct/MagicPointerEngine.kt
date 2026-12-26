@@ -28,6 +28,7 @@ import kotlin.math.sqrt
 data class MagicPointerState(
     val connected: Boolean = false,
     val connecting: Boolean = false,
+    val overlayActive: Boolean = false,
     val tvWidth: Int = 1920,
     val tvHeight: Int = 1080,
     val cursorX: Float = 0.5f,
@@ -145,13 +146,19 @@ class MagicPointerEngine(
                 val parts = readyLine.split(':')
                 val tvW = parts.getOrNull(1)?.toIntOrNull() ?: 1920
                 val tvH = parts.getOrNull(2)?.toIntOrNull() ?: 1080
+                val overlayReady = parts.getOrNull(3) == "1"
 
                 _state.value = _state.value.copy(
                     connected = true,
                     connecting = false,
+                    overlayActive = overlayReady,
                     tvWidth = tvW,
                     tvHeight = tvH,
-                    statusText = if (gyroSensor != null) "Air Mouse Ready ($tvW×$tvH)" else "Trackpad Ready ($tvW×$tvH)",
+                    statusText = if (overlayReady) {
+                        if (gyroSensor != null) "TV Cursor Active ($tvW×$tvH)" else "Trackpad Cursor Active ($tvW×$tvH)"
+                    } else {
+                        if (gyroSensor != null) "TV Pointer Ready (No Overlay)" else "Trackpad Ready (No Overlay)"
+                    },
                     error = null,
                 )
 
@@ -178,11 +185,18 @@ class MagicPointerEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                val rawMsg = e.message?.trim().orEmpty()
+                val friendly = when {
+                    rawMsg.isEmpty() -> "TV offline or ADB unauthorized — connect TV & enable Network Debugging"
+                    rawMsg.contains("ADB", ignoreCase = true) || rawMsg.contains("unauthor", ignoreCase = true) -> rawMsg
+                    else -> "$rawMsg — verify TV is awake & ADB Network Debugging is ON"
+                }
                 _state.value = _state.value.copy(
                     connected = false,
                     connecting = false,
+                    overlayActive = false,
                     statusText = "Pointer unavailable",
-                    error = e.message ?: "Connect TV ADB in Settings first.",
+                    error = friendly,
                 )
             }
         }

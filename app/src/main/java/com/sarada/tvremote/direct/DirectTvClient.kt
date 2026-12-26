@@ -163,21 +163,32 @@ class DirectTvClient(private val context: Context) {
         disconnectRemoteOnly()
         val identity = certStore.getOrCreateIdentity()
         val ssl = certStore.createSslContext(identity)
-        val socket = (ssl.socketFactory.createSocket() as SSLSocket)
-        try {
-            socket.connect(InetSocketAddress(host, 6466), 5000)
-            socket.soTimeout = 10000
-            socket.startHandshake()
-        } catch (e: SSLException) {
-            try { socket.close() } catch (_: Exception) {}
-            throw NeedsDirectPairingException("Pairing needed: ${e.message}")
-        } catch (e: Exception) {
-            try { socket.close() } catch (_: Exception) {}
-            throw e
-        }
+        val timeoutMs = if (TailscaleHelper.isTailscaleCgnatIp(host)) 9000 else 5000
 
-        val input = socket.inputStream
-        val output = socket.outputStream
+        var socket: SSLSocket? = null
+        var lastConnErr: Exception? = null
+        for (attempt in 0..1) {
+            val s = (ssl.socketFactory.createSocket() as SSLSocket)
+            try {
+                s.connect(InetSocketAddress(host, 6466), timeoutMs)
+                s.soTimeout = 10000
+                s.startHandshake()
+                socket = s
+                break
+            } catch (e: SSLException) {
+                try { s.close() } catch (_: Exception) {}
+                throw NeedsDirectPairingException("Pairing needed: ${e.message}")
+            } catch (e: Exception) {
+                try { s.close() } catch (_: Exception) {}
+                lastConnErr = e
+                if (attempt == 0 && TailscaleHelper.isTailscaleCgnatIp(host)) {
+                    delay(500)
+                }
+            }
+        }
+        val connectedSocket = socket ?: throw (lastConnErr ?: Exception("Unable to connect to $host"))
+        val input = connectedSocket.inputStream
+        val output = connectedSocket.outputStream
         var started = false
         val desiredFeatures = 1L or 2L or 4L or 32L or 64L or 512L // PING | KEY | IME | POWER | VOLUME | APP_LINK
 
@@ -212,18 +223,18 @@ class DirectTvClient(private val context: Context) {
                 }
             }
         } catch (e: NeedsDirectPairingException) {
-            try { socket.close() } catch (_: Exception) {}
+            try { connectedSocket.close() } catch (_: Exception) {}
             throw e
         } catch (e: SSLException) {
-            try { socket.close() } catch (_: Exception) {}
+            try { connectedSocket.close() } catch (_: Exception) {}
             throw NeedsDirectPairingException("Pairing required: ${e.message}")
         } catch (e: Exception) {
-            try { socket.close() } catch (_: Exception) {}
+            try { connectedSocket.close() } catch (_: Exception) {}
             throw NeedsDirectPairingException("Direct handshake interrupted (${e.message})")
         }
 
-        socket.soTimeout = 0
-        remoteSocket = socket
+        connectedSocket.soTimeout = 0
+        remoteSocket = connectedSocket
         remoteOut = output
         savedHost = host
         savedName = name

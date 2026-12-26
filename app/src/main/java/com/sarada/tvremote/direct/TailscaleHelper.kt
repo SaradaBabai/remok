@@ -1,9 +1,9 @@
 package com.sarada.tvremote.direct
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -15,7 +15,7 @@ data class NetworkSnapshot(
 
 /**
  * Inspects local phone network interfaces to auto-detect Tailscale VPN (100.64.0.0/10)
- * and home Wi-Fi LAN IPv4 addresses, plus helpers to open the official Tailscale app.
+ * and home Wi-Fi LAN IPv4 addresses, plus safe launchers for Tailscale & Android VPN Settings.
  */
 object TailscaleHelper {
     private const val TAILSCALE_PKG = "com.tailscale.ipn"
@@ -77,23 +77,12 @@ object TailscaleHelper {
         return true
     }
 
-    /**
-     * Triggers Tailscale VPN ON via its official broadcast receiver without leaving Remok.
-     */
-    fun connectVpn(context: Context): Boolean = sendTailscaleAction(context, "com.tailscale.ipn.CONNECT_VPN")
-
-    /**
-     * Triggers Tailscale VPN OFF via its official broadcast receiver.
-     */
-    fun disconnectVpn(context: Context): Boolean = sendTailscaleAction(context, "com.tailscale.ipn.DISCONNECT_VPN")
-
-    private fun sendTailscaleAction(context: Context, action: String): Boolean {
+    fun openVpnSettings(context: Context): Boolean {
         return try {
-            val intent = Intent(action).apply {
-                setPackage(TAILSCALE_PKG)
-                component = ComponentName(TAILSCALE_PKG, "com.tailscale.ipn.IPNReceiver")
+            val intent = Intent(Settings.ACTION_VPN_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.sendBroadcast(intent)
+            context.startActivity(intent)
             true
         } catch (_: Exception) {
             false

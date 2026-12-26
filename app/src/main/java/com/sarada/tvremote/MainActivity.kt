@@ -320,13 +320,11 @@ private fun TvRemoteApp(
     val directState by directTv.state.collectAsState()
     val directAdbState by directAdb.state.collectAsState()
 
-    var autoTailscaleConnect by remember { mutableStateOf(RemokPrefs.isAutoTailscaleEnabled(context)) }
-    var autoTailscaleDisconnect by remember { mutableStateOf(RemokPrefs.isAutoTailscaleDisconnectEnabled(context)) }
     var lockScreenControls by remember { mutableStateOf(RemokPrefs.isLockScreenControlsEnabled(context)) }
     var hapticsEnabled by remember { mutableStateOf(RemokPrefs.isHapticsEnabled(context)) }
     var movieSceneTarget by remember { mutableStateOf(RemokPrefs.getMovieSceneTarget(context)) }
     var bedtimeMinutes by remember { mutableIntStateOf(RemokPrefs.getBedtimeSleepMinutes(context)) }
-    var lastAutoTsMs by remember { mutableLongStateOf(0L) }
+    var lastTsAutoConnectMs by remember { mutableLongStateOf(0L) }
 
     val privateAudioEngine = remember { TvMirrorEngine(context.applicationContext, directAdb) }
     val privateAudioStats by privateAudioEngine.stats.collectAsState()
@@ -533,8 +531,12 @@ private fun TvRemoteApp(
         // Direct Phone -> TV mode: smart auto-select between Home Wi-Fi TV & Tailscale TV!
         if (directTv.state.value.state == "disconnected") {
             val savedTs = api.tailscaleTvIp
+            val now = System.currentTimeMillis()
             if (!netSnap.tailscaleIp.isNullOrBlank() && netSnap.lanIp.isNullOrBlank() && !savedTs.isNullOrBlank()) {
-                try { directTv.connectOrPair(savedTs, "TV (Tailscale)") } catch (_: Exception) {}
+                if (now - lastTsAutoConnectMs >= 15_000L) {
+                    lastTsAutoConnectMs = now
+                    try { directTv.connectOrPair(savedTs, "TV (Tailscale)") } catch (_: Exception) {}
+                }
             } else if (directTv.savedHost != null) {
                 directTv.connectIfSaved()
             }
@@ -681,56 +683,16 @@ private fun TvRemoteApp(
         }
     }
 
-    fun triggerAutoTailscaleIfNeeded(manual: Boolean = false) {
-        val snap = TailscaleHelper.inspect(context)
-        netSnap = snap
-        val hasSavedTsIp = !api.tailscaleTvIp.isNullOrBlank()
-        val needsVpn = (snap.lanIp == null && snap.tailscaleIp == null && snap.tailscaleInstalled && (manual || (autoTailscaleConnect && hasSavedTsIp)))
-        if (!needsVpn) return
-        val now = System.currentTimeMillis()
-        if (!manual && now - lastAutoTsMs < 15_000L) return
-        lastAutoTsMs = now
-        val sent = TailscaleHelper.connectVpn(context)
-        if (sent) {
-            infoBanner = "Auto-enabling Tailscale VPN for 5G TV control..."
-            scope.launch {
-                repeat(8) {
-                    delay(800)
-                    val refreshed = TailscaleHelper.inspect(context)
-                    netSnap = refreshed
-                    if (!refreshed.tailscaleIp.isNullOrBlank()) {
-                        val tsHost = api.tailscaleTvIp
-                        if (!tsHost.isNullOrBlank()) {
-                            runCatching { directTv.connectOrPair(tsHost, "TV (Tailscale)") }
-                            runCatching { directAdb.connect(tsHost) }
-                        }
-                        infoBanner = "Tailscale VPN connected (${refreshed.tailscaleIp})!"
-                        return@launch
-                    }
-                }
-            }
-        } else if (manual) {
-            TailscaleHelper.openTailscaleApp(context)
-        }
-    }
-
-    fun toggleTailscaleVpn() {
+    fun openTailscalePanel() {
         performHaptic()
         val snap = TailscaleHelper.inspect(context)
         netSnap = snap
         if (!snap.tailscaleInstalled) {
-            errorBanner = "Install Tailscale from Google Play Store for 5G remote control."
+            errorBanner = "Install the official Tailscale app from Google Play Store for remote 5G TV access."
             return
         }
-        if (!snap.tailscaleIp.isNullOrBlank()) {
-            TailscaleHelper.disconnectVpn(context)
-            infoBanner = "Turning OFF Tailscale VPN..."
-            scope.launch {
-                delay(1200)
-                netSnap = TailscaleHelper.inspect(context)
-            }
-        } else {
-            triggerAutoTailscaleIfNeeded(manual = true)
+        if (!TailscaleHelper.openTailscaleApp(context)) {
+            TailscaleHelper.openVpnSettings(context)
         }
     }
 
@@ -740,15 +702,7 @@ private fun TvRemoteApp(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     checkOtaSilently(force = true)
-                    triggerAutoTailscaleIfNeeded(manual = false)
-                }
-                Lifecycle.Event.ON_STOP -> {
-                    if (autoTailscaleDisconnect && !inPipMode && !pipActiveSession) {
-                        val snap = TailscaleHelper.inspect(context)
-                        if (!snap.tailscaleIp.isNullOrBlank()) {
-                            TailscaleHelper.disconnectVpn(context)
-                        }
-                    }
+                    netSnap = TailscaleHelper.inspect(context)
                 }
                 else -> {}
             }
@@ -762,7 +716,6 @@ private fun TvRemoteApp(
 
     LaunchedEffect(Unit) {
         directTv.startDiscovery()
-        triggerAutoTailscaleIfNeeded(manual = false)
         refreshStatus()
         if (pcOnline || !directTv.savedHost.isNullOrBlank()) {
             refreshInstalledApps()
@@ -1151,7 +1104,7 @@ private fun TvRemoteApp(
                 demoMode = demoMode,
                 onDemoToggle = { demoMode = !demoMode },
                 onConnectClick = { showConnectDialog = true },
-                onTailscaleToggle = { toggleTailscaleVpn() },
+                onTailscaleToggle = { openTailscalePanel() },
                 onSleepClick = { showSleepDialog = true },
                 onMirrorClick = { showMirrorDialog = true },
             )
@@ -1418,8 +1371,6 @@ private fun TvRemoteApp(
                     details = tvDetails,
                     netSnap = netSnap,
                     savedTailscaleTvIp = api.tailscaleTvIp.orEmpty(),
-                    autoTailscaleConnect = autoTailscaleConnect,
-                    autoTailscaleDisconnect = autoTailscaleDisconnect,
                     lockScreenControls = lockScreenControls,
                     hapticsEnabled = hapticsEnabled,
                     movieSceneTarget = movieSceneTarget,
@@ -1472,20 +1423,15 @@ private fun TvRemoteApp(
                             }
                         }
                     },
-                    onAutoTailscaleChange = { enabled ->
-                        autoTailscaleConnect = enabled
-                        RemokPrefs.setAutoTailscaleEnabled(context, enabled)
-                        if (enabled) triggerAutoTailscaleIfNeeded(manual = false)
-                    },
-                    onAutoTailscaleDisconnectChange = { enabled ->
-                        autoTailscaleDisconnect = enabled
-                        RemokPrefs.setAutoTailscaleDisconnectEnabled(context, enabled)
-                    },
                     onSaveTailscaleTvIp = { ip ->
                         api.tailscaleTvIp = ip
                         infoBanner = if (ip.isBlank()) "Cleared Tailscale TV IP." else "Saved TV Tailscale IP: $ip"
                     },
-                    onToggleTailscaleVpn = { toggleTailscaleVpn() },
+                    onOpenTailscale = { openTailscalePanel() },
+                    onOpenVpnSettings = {
+                        performHaptic()
+                        TailscaleHelper.openVpnSettings(context)
+                    },
                     onConnectTailscaleTv = { ip ->
                         scope.launch {
                             try {
